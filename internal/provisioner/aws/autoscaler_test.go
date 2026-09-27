@@ -104,3 +104,40 @@ func TestDelete_RemovesTheClusterAutoscalerRole(t *testing.T) {
 		t.Errorf("inline policies on %s survived Delete: %v", role, f.inlinePolicies[role])
 	}
 }
+
+// A cluster an older kubespin bound in kube-system gets its association
+// moved to the addon's own namespace, and the kube-system one removed.
+func TestReconcile_MovesTheLegacyClusterAutoscalerIdentity(t *testing.T) {
+	f := newFakeAWS()
+	spec := testSpec()
+	f.activeCluster(spec)
+	f.withNodePool(spec, spec.NodePools[0])
+	f.podIdentities = append(f.podIdentities, ekstypes.PodIdentityAssociation{
+		AssociationId:  aws.String("legacy"),
+		Namespace:      aws.String(legacyClusterAutoscalerNamespace),
+		ServiceAccount: aws.String(core.ClusterAutoscalerServiceAccount),
+	})
+
+	p := NewClusterProvisioner(f.clients())
+	if _, err := p.Reconcile(t.Context(), spec); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	var namespaces []string
+	for _, pi := range f.podIdentities {
+		if aws.ToString(pi.ServiceAccount) == core.ClusterAutoscalerServiceAccount {
+			namespaces = append(namespaces, aws.ToString(pi.Namespace))
+		}
+	}
+	if len(namespaces) != 1 || namespaces[0] != core.ClusterAutoscalerNamespace {
+		t.Errorf("cluster-autoscaler associations in %v, want only %s", namespaces, core.ClusterAutoscalerNamespace)
+	}
+
+	f.calls = nil
+	if _, err := p.Reconcile(t.Context(), spec); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if f.called("CreatePodIdentityAssociation", "DeletePodIdentityAssociation") {
+		t.Error("a converged cluster's autoscaler identity was changed again")
+	}
+}

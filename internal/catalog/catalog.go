@@ -209,7 +209,7 @@ var baseAddons = []core.AddonRef{
 		Chart:      "kyverno-policies",
 		Repository: "https://kyverno.github.io/kyverno",
 		Version:    "3.9.1",
-		Namespace:  "kyverno",
+		Namespace:  "kyverno-policies",
 		Values: map[string]any{
 			"podSecurityStandard":     "baseline",
 			"validationFailureAction": "Audit",

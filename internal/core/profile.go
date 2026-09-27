@@ -16,9 +16,15 @@ var namePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{1,61}[a-z0-9]$`)
 // any provisioner that binds cloud permissions to it (AWS's Pod Identity
 // association), so the two cannot drift apart.
 const (
-	ClusterAutoscalerNamespace      = "kube-system"
+	ClusterAutoscalerNamespace      = "cluster-autoscaler"
 	ClusterAutoscalerServiceAccount = "cluster-autoscaler"
 )
+
+// reservedNamespaces are the namespaces Kubernetes itself owns. No addon may
+// install into one: every addon gets a namespace of its own (see
+// Profile.Validate), so a chart's resources, RBAC, and teardown stay scoped
+// to that addon rather than mixed in with the cluster's system components.
+var reservedNamespaces = []string{"default", "kube-system", "kube-public", "kube-node-lease"}
 
 // AddonRef is one Helm chart delivered to a cluster. Each addon becomes its own
 // Argo CD Application, so addons sync and fail independently of one another.
@@ -57,6 +63,9 @@ func (a AddonRef) Validate() error {
 	}
 	if a.Namespace == "" {
 		errs = append(errs, fmt.Errorf("%w: addon %q: namespace is required", ErrInvalidSpec, a.Name))
+	}
+	if slices.Contains(reservedNamespaces, a.Namespace) {
+		errs = append(errs, fmt.Errorf("%w: addon %q: namespace %q is reserved; give the addon its own", ErrInvalidSpec, a.Name, a.Namespace))
 	}
 	for _, p := range a.Providers {
 		if !p.Valid() {
@@ -153,10 +162,11 @@ func (p Profile) Addon(name string) (AddonRef, bool) {
 }
 
 // Validate checks the profile and every addon it carries, rejecting duplicate
-// addon names — two Argo CD Applications cannot share a name. Two entries
-// may share a name only when their Providers gates are disjoint (one
-// configured per cloud): ForProvider then keeps at most one of them for any
-// cluster, so no cluster ever renders both.
+// addon names — two Argo CD Applications cannot share a name — and two
+// addons sharing a namespace, since every addon gets a namespace of its own.
+// Two entries may share a name or a namespace only when their Providers
+// gates are disjoint (one configured per cloud): ForProvider then keeps at
+// most one of them for any cluster, so no cluster ever renders both.
 func (p Profile) Validate() error {
 	var errs []error
 	if p.Name == "" {
@@ -166,6 +176,7 @@ func (p Profile) Validate() error {
 		errs = append(errs, fmt.Errorf("%w: profile %q: at least one addon is required", ErrInvalidSpec, p.Name))
 	}
 	seen := make(map[string][]AddonRef, len(p.Addons))
+	inNamespace := make(map[string][]AddonRef, len(p.Addons))
 	for _, a := range p.Addons {
 		if err := a.Validate(); err != nil {
 			errs = append(errs, err)
@@ -177,6 +188,14 @@ func (p Profile) Validate() error {
 			}
 		}
 		seen[a.Name] = append(seen[a.Name], a)
+		for _, prev := range inNamespace[a.Namespace] {
+			if a.Namespace != "" && prev.Name != a.Name && prev.sharesProviderWith(a) {
+				errs = append(errs, fmt.Errorf("%w: profile %q: addons %q and %q share namespace %q",
+					ErrInvalidSpec, p.Name, prev.Name, a.Name, a.Namespace))
+				break
+			}
+		}
+		inNamespace[a.Namespace] = append(inNamespace[a.Namespace], a)
 	}
 	return errors.Join(errs...)
 }

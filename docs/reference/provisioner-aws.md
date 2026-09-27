@@ -241,7 +241,8 @@ Where AWS ships an EKS add-on for a component a cluster needs, kubespin installs
 `ensureClusterAutoscalerIdentity` gives the catalog's `cluster-autoscaler` addon its AWS permissions. It runs on every non-Auto-Mode `Create`/`Reconcile`, and each step is a no-op when nothing has drifted:
 
 1. Ensures role `kubespin-<id>-cluster-autoscaler`, trusting `pods.eks.amazonaws.com`, with an inline policy. The policy allows the read-only Auto Scaling/EC2 discovery calls everywhere, but `SetDesiredCapacity`/`TerminateInstanceInAutoScalingGroup` only on groups tagged `k8s.io/cluster-autoscaler/<cluster>=owned`.
-2. Binds that role to `kube-system/cluster-autoscaler` with an EKS Pod Identity association.
+2. Binds that role to `cluster-autoscaler/cluster-autoscaler` with an EKS Pod Identity association.
+3. Deletes the `kube-system/cluster-autoscaler` association an older kubespin created before the addon got its own namespace; left behind, it would grant this cluster's Auto Scaling permissions to any service account later created under that name in `kube-system`.
 
 AWS ships no EKS add-on for cluster-autoscaler, so it stays a catalog Helm chart. Its association is created directly (`CreatePodIdentityAssociation`) rather than through `CreateAddon`, and the chart's values only need to name the service account. It depends on the `eks-pod-identity-agent` add-on from `addons.go`. `Delete` removes the role; `deleteRole` now also deletes inline policies, because IAM refuses to delete a role that still has one.
 
@@ -254,7 +255,7 @@ Narrow interfaces over the AWS SDK v2 clients.
 <details>
 <summary>Signature</summary>
 
-- **`eksAPI`:** `DescribeCluster`, `CreateCluster`, `UpdateClusterConfig`, `DeleteCluster`, `ListNodegroups`, `DescribeNodegroup`, `CreateNodegroup`, `UpdateNodegroupConfig`, `DeleteNodegroup`, `DescribeAddon`, `CreateAddon`, `UpdateAddon`, `ListPodIdentityAssociations`, `CreatePodIdentityAssociation`.
+- **`eksAPI`:** `DescribeCluster`, `CreateCluster`, `UpdateClusterConfig`, `DeleteCluster`, `ListNodegroups`, `DescribeNodegroup`, `CreateNodegroup`, `UpdateNodegroupConfig`, `DeleteNodegroup`, `DescribeAddon`, `CreateAddon`, `UpdateAddon`, `ListPodIdentityAssociations`, `CreatePodIdentityAssociation`, `DeletePodIdentityAssociation`.
 - **`iamAPI`:** service roles and add-on Pod Identity roles — `GetRole`, `CreateRole`, `DeleteRole`, `UpdateAssumeRolePolicy`, `AttachRolePolicy`, `ListAttachedRolePolicies`, `DetachRolePolicy`, `GetRolePolicy`, `PutRolePolicy`, `ListRolePolicies`, `DeleteRolePolicy`, `ListInstanceProfilesForRole`, `RemoveRoleFromInstanceProfile`; plus `ListOpenIDConnectProviders`, `GetOpenIDConnectProvider`, `DeleteOpenIDConnectProvider`, used only to remove the OIDC provider an IRSA-era cluster had.
 - **`ec2API`:** when `spec.Subnets` is empty, VPC/subnet/IGW/route-table creation (`DescribeVpcs`, `CreateVpc`, `ModifyVpcAttribute`, `DescribeAvailabilityZones`, `DescribeSubnets`, `CreateSubnet`, `DescribeInternetGateways`, `CreateInternetGateway`, `AttachInternetGateway`, `DescribeRouteTables`, `CreateRouteTable`, `CreateRoute`, `AssociateRouteTable`); for a node pool with `instanceType: auto`, the spot price lookup at node-group creation (`DescribeSubnets`, `DescribeInstanceTypes`, `DescribeInstanceTypeOfferings`, `DescribeSpotPriceHistory`).
 

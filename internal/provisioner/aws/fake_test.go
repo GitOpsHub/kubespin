@@ -114,7 +114,7 @@ var mutatingCalls = []string{
 	"CreateRole", "DeleteRole", "AttachRolePolicy", "DetachRolePolicy",
 	"RemoveRoleFromInstanceProfile",
 	"UpdateAssumeRolePolicy", "CreateOpenIDConnectProvider",
-	"CreateAddon", "UpdateAddon", "CreatePodIdentityAssociation",
+	"CreateAddon", "UpdateAddon", "CreatePodIdentityAssociation", "DeletePodIdentityAssociation",
 	"PutRolePolicy", "DeleteRolePolicy",
 	"AuthorizeSecurityGroupEgress",
 	"CreateVpc", "ModifyVpcAttribute", "CreateSubnet", "ModifySubnetAttribute",
@@ -865,7 +865,9 @@ func (f *fakeAWS) ListPodIdentityAssociations(_ context.Context, in *eks.ListPod
 	var out []ekstypes.PodIdentityAssociationSummary
 	for _, a := range f.podIdentities {
 		if aws.ToString(a.Namespace) == aws.ToString(in.Namespace) && aws.ToString(a.ServiceAccount) == aws.ToString(in.ServiceAccount) {
-			out = append(out, ekstypes.PodIdentityAssociationSummary{Namespace: a.Namespace, ServiceAccount: a.ServiceAccount})
+			out = append(out, ekstypes.PodIdentityAssociationSummary{
+				AssociationId: a.AssociationId, Namespace: a.Namespace, ServiceAccount: a.ServiceAccount,
+			})
 		}
 	}
 	return &eks.ListPodIdentityAssociationsOutput{Associations: out}, nil
@@ -873,9 +875,23 @@ func (f *fakeAWS) ListPodIdentityAssociations(_ context.Context, in *eks.ListPod
 
 func (f *fakeAWS) CreatePodIdentityAssociation(_ context.Context, in *eks.CreatePodIdentityAssociationInput, _ ...func(*eks.Options)) (*eks.CreatePodIdentityAssociationOutput, error) {
 	f.record("CreatePodIdentityAssociation")
-	a := ekstypes.PodIdentityAssociation{Namespace: in.Namespace, ServiceAccount: in.ServiceAccount, RoleArn: in.RoleArn}
+	a := ekstypes.PodIdentityAssociation{
+		AssociationId: aws.String("association/" + aws.ToString(in.Namespace) + "/" + aws.ToString(in.ServiceAccount)),
+		Namespace:     in.Namespace, ServiceAccount: in.ServiceAccount, RoleArn: in.RoleArn,
+	}
 	f.podIdentities = append(f.podIdentities, a)
 	return &eks.CreatePodIdentityAssociationOutput{Association: &a}, nil
+}
+
+func (f *fakeAWS) DeletePodIdentityAssociation(_ context.Context, in *eks.DeletePodIdentityAssociationInput, _ ...func(*eks.Options)) (*eks.DeletePodIdentityAssociationOutput, error) {
+	f.record("DeletePodIdentityAssociation")
+	for i, a := range f.podIdentities {
+		if aws.ToString(a.AssociationId) == aws.ToString(in.AssociationId) {
+			f.podIdentities = slices.Delete(f.podIdentities, i, i+1)
+			return &eks.DeletePodIdentityAssociationOutput{Association: &a}, nil
+		}
+	}
+	return nil, &ekstypes.ResourceNotFoundException{Message: aws.String("association not found")}
 }
 
 func (f *fakeAWS) GetRolePolicy(_ context.Context, in *iam.GetRolePolicyInput, _ ...func(*iam.Options)) (*iam.GetRolePolicyOutput, error) {

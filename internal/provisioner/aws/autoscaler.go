@@ -22,6 +22,13 @@ import (
 // role. AWS publishes no managed policy for cluster-autoscaler.
 const clusterAutoscalerPolicyName = "cluster-autoscaler"
 
+// legacyClusterAutoscalerNamespace is where kubespin ran cluster-autoscaler
+// before every addon got a namespace of its own. The Pod Identity association
+// an older build created there is removed once the current one exists: left
+// behind, it would hand this cluster's Auto Scaling permissions to any
+// service account later created as kube-system/cluster-autoscaler.
+const legacyClusterAutoscalerNamespace = "kube-system"
+
 // ensureClusterAutoscalerIdentity gives the catalog's cluster-autoscaler
 // addon the AWS permissions it needs to resize the cluster's managed node
 // groups: a role scoped to the node groups' Auto Scaling groups, bound to the
@@ -54,25 +61,56 @@ func (p *ClusterProvisioner) ensureClusterAutoscalerIdentity(
 	}
 	// The role name is deterministic, so an existing association for this
 	// service account already points at it.
-	if len(listed.Associations) > 0 {
-		return nil
+	if len(listed.Associations) == 0 {
+		if _, err := p.c.eks.CreatePodIdentityAssociation(ctx, &eks.CreatePodIdentityAssociationInput{
+			ClusterName:    aws.String(names{spec}.cluster()),
+			Namespace:      aws.String(core.ClusterAutoscalerNamespace),
+			ServiceAccount: aws.String(core.ClusterAutoscalerServiceAccount),
+			RoleArn:        aws.String(roleARN),
+			Tags:           tags(spec),
+		}); err != nil {
+			var exists *ekstypes.ResourceInUseException
+			if !errors.As(err, &exists) {
+				return fmt.Errorf("creating pod identity association for cluster-autoscaler on %s: %w", spec.ID, err)
+			}
+		} else {
+			p.c.logger.Info("Bound Cluster Autoscaler Identity", "role", role)
+			record(change, "bind cluster-autoscaler identity")
+		}
 	}
 
-	if _, err := p.c.eks.CreatePodIdentityAssociation(ctx, &eks.CreatePodIdentityAssociationInput{
-		ClusterName:    aws.String(names{spec}.cluster()),
-		Namespace:      aws.String(core.ClusterAutoscalerNamespace),
+	return p.removeLegacyClusterAutoscalerIdentity(ctx, spec, change)
+}
+
+// removeLegacyClusterAutoscalerIdentity deletes the association an older
+// kubespin bound in legacyClusterAutoscalerNamespace. A cluster that never
+// had one costs a single list call.
+func (p *ClusterProvisioner) removeLegacyClusterAutoscalerIdentity(
+	ctx context.Context, spec core.ClusterSpec, change *provisioner.Change,
+) error {
+	clusterName := names{spec}.cluster()
+	listed, err := p.c.eks.ListPodIdentityAssociations(ctx, &eks.ListPodIdentityAssociationsInput{
+		ClusterName:    aws.String(clusterName),
+		Namespace:      aws.String(legacyClusterAutoscalerNamespace),
 		ServiceAccount: aws.String(core.ClusterAutoscalerServiceAccount),
-		RoleArn:        aws.String(roleARN),
-		Tags:           tags(spec),
-	}); err != nil {
-		var exists *ekstypes.ResourceInUseException
-		if errors.As(err, &exists) {
-			return nil
-		}
-		return fmt.Errorf("creating pod identity association for cluster-autoscaler on %s: %w", spec.ID, err)
+	})
+	if err != nil {
+		return fmt.Errorf("listing legacy pod identity associations for %s: %w", spec.ID, err)
 	}
-	p.c.logger.Info("Bound Cluster Autoscaler Identity", "role", role)
-	record(change, "bind cluster-autoscaler identity")
+	for _, a := range listed.Associations {
+		if _, err := p.c.eks.DeletePodIdentityAssociation(ctx, &eks.DeletePodIdentityAssociationInput{
+			ClusterName:   aws.String(clusterName),
+			AssociationId: a.AssociationId,
+		}); err != nil {
+			var missing *ekstypes.ResourceNotFoundException
+			if errors.As(err, &missing) {
+				continue
+			}
+			return fmt.Errorf("deleting legacy cluster-autoscaler pod identity association on %s: %w", spec.ID, err)
+		}
+		p.c.logger.Info("Removed Legacy Cluster Autoscaler Identity", "namespace", legacyClusterAutoscalerNamespace)
+		record(change, "remove legacy cluster-autoscaler identity")
+	}
 	return nil
 }
 

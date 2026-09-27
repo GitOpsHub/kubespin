@@ -408,7 +408,7 @@ func (a AddonRef) Validate() error
 func (a AddonRef) SupportsProvider(provider Provider) bool
 ```
 
-- **Behavior:** `Validate` requires `Name` (valid name pattern), `Chart`, `Repository`, `Namespace`, and each entry in `Providers` to be `Valid()`; `SupportsProvider` is true when `Providers` is empty or contains `provider`.
+- **Behavior:** `Validate` requires `Name` (valid name pattern), `Chart`, `Repository`, `Namespace`, and each entry in `Providers` to be `Valid()`, and rejects the Kubernetes-owned namespaces (`default`, `kube-system`, `kube-public`, `kube-node-lease`) — every addon gets a namespace of its own; `SupportsProvider` is true when `Providers` is empty or contains `provider`.
 - **Invariants:** `Version` is mandatory — an unpinned addon would make a cluster's resolved state unreproducible, breaking the `.state.yaml` no-op guarantee.
 
 </details>
@@ -470,8 +470,8 @@ func (p Profile) Addon(name string) (AddonRef, bool)
 func (p Profile) Validate() error
 ```
 
-- **Behavior:** `ForProvider` returns a copy of `p` with every addon that does not support `provider` dropped (via `AddonRef.SupportsProvider`); `ForAutopilot` returns a copy of `p` with every addon dropped when `autopilot` is true (GKE Autopilot and EKS Auto Mode manage compute, storage, load balancing, and autoscaling natively, so none of a size tier's addons are meaningful — the cluster gets nothing beyond Argo CD itself, re-added by `catalog.withArgoCDAddon`); `Addon` looks up an addon by name, reporting whether it was found; `Validate` requires a non-empty `Name`, requires at least one addon, validates each `AddonRef`, and rejects duplicate addon names (two Argo CD Applications cannot share a name).
-- **Invariants:** callers resolve a profile for a specific cluster's provider through `ForProvider` before applying override patches, so an addon configured for one cloud never renders into another cloud's `addons.yaml`, and an override naming a gated-out addon correctly fails as unknown rather than silently applying. `Profile.Validate` allows two addons with the same name only when their `Providers` gates are disjoint, so `ForProvider` keeps at most one of them.
+- **Behavior:** `ForProvider` returns a copy of `p` with every addon that does not support `provider` dropped (via `AddonRef.SupportsProvider`); `ForAutopilot` returns a copy of `p` with every addon dropped when `autopilot` is true (GKE Autopilot and EKS Auto Mode manage compute, storage, load balancing, and autoscaling natively, so none of a size tier's addons are meaningful — the cluster gets nothing beyond Argo CD itself, re-added by `catalog.withArgoCDAddon`); `Addon` looks up an addon by name, reporting whether it was found; `Validate` requires a non-empty `Name`, requires at least one addon, validates each `AddonRef`, and rejects duplicate addon names (two Argo CD Applications cannot share a name) and two addons sharing a namespace.
+- **Invariants:** callers resolve a profile for a specific cluster's provider through `ForProvider` before applying override patches, so an addon configured for one cloud never renders into another cloud's `addons.yaml`, and an override naming a gated-out addon correctly fails as unknown rather than silently applying. `Profile.Validate` allows two addons with the same name, or the same namespace, only when their `Providers` gates are disjoint, so `ForProvider` keeps at most one of them.
 - **Behavior:** `Addon` is what `internal/orchestrator.installArgoCDStep` uses to pull the `"argocd"` entry `catalog.ResolveForCluster` guarantees is always present, instead of a caller-side loop.
 
 </details>

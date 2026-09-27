@@ -127,7 +127,7 @@ func TestProfileForAutopilot(t *testing.T) {
 	agnostic := validAddon()
 	autoscaler := AddonRef{
 		Name: "cluster-autoscaler", Chart: "cluster-autoscaler", Repository: "https://example",
-		Version: "1.0.0", Namespace: "kube-system",
+		Version: "1.0.0", Namespace: "cluster-autoscaler",
 	}
 	p := Profile{Name: "small", Addons: []AddonRef{agnostic, autoscaler}}
 
@@ -180,7 +180,7 @@ func TestProfileValidate_DuplicateNamesNeedDisjointProviders(t *testing.T) {
 	entry := func(providers ...Provider) AddonRef {
 		return AddonRef{
 			Name: "cluster-autoscaler", Chart: "cluster-autoscaler", Repository: "https://example",
-			Version: "1.0.0", Namespace: "kube-system", Providers: providers,
+			Version: "1.0.0", Namespace: "cluster-autoscaler", Providers: providers,
 		}
 	}
 	for _, tc := range []struct {
@@ -191,6 +191,41 @@ func TestProfileValidate_DuplicateNamesNeedDisjointProviders(t *testing.T) {
 		{"disjoint", []AddonRef{entry(ProviderAWS), entry(ProviderGCP, ProviderAzure)}, false},
 		{"overlapping", []AddonRef{entry(ProviderAWS), entry(ProviderAWS, ProviderGCP)}, true},
 		{"one ungated", []AddonRef{entry(), entry(ProviderAWS)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Profile{Name: "small", Addons: tc.addons}.Validate()
+			if (err != nil) != tc.wantErr {
+				t.Errorf("Validate() = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestAddonValidate_RejectsReservedNamespaces(t *testing.T) {
+	for _, ns := range []string{"default", "kube-system", "kube-public", "kube-node-lease"} {
+		a := validAddon()
+		a.Namespace = ns
+		if err := a.Validate(); !errors.Is(err, ErrInvalidSpec) {
+			t.Errorf("namespace %q: error = %v, want one wrapping ErrInvalidSpec", ns, err)
+		}
+	}
+}
+
+func TestProfileValidate_SharedNamespacesNeedDisjointProviders(t *testing.T) {
+	entry := func(name string, providers ...Provider) AddonRef {
+		return AddonRef{
+			Name: name, Chart: name, Repository: "https://example",
+			Version: "1.0.0", Namespace: "shared", Providers: providers,
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		addons  []AddonRef
+		wantErr bool
+	}{
+		{"disjoint", []AddonRef{entry("one", ProviderAWS), entry("two", ProviderGCP)}, false},
+		{"overlapping", []AddonRef{entry("one", ProviderAWS), entry("two", ProviderAWS, ProviderGCP)}, true},
+		{"ungated", []AddonRef{entry("one"), entry("two")}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := Profile{Name: "small", Addons: tc.addons}.Validate()
