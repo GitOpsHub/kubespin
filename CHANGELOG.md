@@ -12,6 +12,11 @@ Do not hand-edit past entries.
 
 ## [Unreleased]
 
+## [v1.5.0] - 2026-09-27
+### Added
+- Enforce namespace isolation for addons and update related logic
+
+
 ## [v1.4.2] - 2026-09-24
 ### Fixed
 - Align command table formatting in README.md
