@@ -67,6 +67,8 @@ See "kubespin <command> --help" for flags and more examples on any command.`,
 	root.AddCommand(
 		newApplyCommand(),
 		newDeleteCommand(),
+		newListCommand(),
+		newInfoCommand(),
 		newLoginCommand(),
 		newStatusCommand(),
 		newLogoutCommand(),

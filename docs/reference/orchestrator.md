@@ -382,8 +382,8 @@ func Teardown(cloud Cloud, repoProv repo.Provisioner, logger *slog.Logger) Teard
 - **Behavior**: builds the `TeardownFunc` performing the reverse-teardown
   sequence described in the
   [Delete step order table](#delete-teardown-stepsgo--deletego):
-  identity deprovision → cluster delete (blocking on
-  `provisioner.WaitUntilGone`) → repository archive.
+  drain load balancers → cluster delete (blocking on
+  `provisioner.WaitUntilGone`) → network delete → repository delete.
 
 </details>
 

@@ -166,6 +166,17 @@ func NewPostgres(ctx context.Context, dsn string, opts ...Option) (*Postgres, er
 	return p, nil
 }
 
+// Close closes the underlying Postgres connection pool.
+func (p *Postgres) Close() error {
+	if p.db == nil {
+		return nil
+	}
+	if err := p.db.Close(); err != nil {
+		return fmt.Errorf("closing postgres connection pool: %w", err)
+	}
+	return nil
+}
+
 // log returns the client's logger, defaulting when the struct was built
 // directly (as the package's own tests do) rather than through NewPostgres.
 func (p *Postgres) log() *slog.Logger {

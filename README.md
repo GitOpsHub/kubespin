@@ -34,7 +34,9 @@ directory. Override the destination with `make build INSTALL_DIR=...`.
 | -------------------------------------- | ----------------------------------------------------------------------------------- |
 | `kubespin login` / `status` / `logout` | Authenticate to (or check, or clear) cloud provider sessions.                       |
 | `kubespin apply`                       | Create or reconcile a cluster to match its desired state. Idempotent and resumable. |
-| `kubespin delete`                      | Decommission a cluster; archives its repository rather than deleting it.            |
+| `kubespin delete`                      | Decommission a cluster, its network, its repository, and its registry record.       |
+| `kubespin list`                        | List clusters recorded in the cluster registry (read-only).                         |
+| `kubespin info`                        | Show a cluster's registry state and captured Argo CD access details (read-only).    |
 
 See [Example workflows](#example-workflows) below for real invocations of
 each, or [docs/examples.md](docs/examples.md) for the full walkthrough.
@@ -60,14 +62,18 @@ kubespin apply --provider aws --region us-east-1 --cluster-id demo-aws \
 ```
 
 ```bash
-# GCP, public cluster, custom node pool
+# AWS, public spot cluster, restricted to caller IP
 kubespin apply --provider aws --region us-east-1 --cluster-id demo-aws-spot \
-  --access public --spot --github-org GitOpsHub \
+  --access public --spot --github-org "$GITHUB_ORG" \
   --authorized-cidrs "$(curl -s https://checkip.amazonaws.com)/32"
+```
 
+```bash
+# GCP, public cluster, custom node pool
 kubespin apply --provider gcp --gcp-project kubernetes-dev-502710 --region us-central1 \
   --cluster-id demo-gcp --access public --size small \
   --instance-type e2-standard-4 --desired-size 3 \
+  --authorized-cidrs "$(curl -s https://checkip.amazonaws.com)/32" \
   --github-org "$GITHUB_ORG"
 ```
 

@@ -133,6 +133,7 @@ func runApply(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	defer closeRegistry(reg)
 
 	// A dry run only reads the Postgres registry, which authenticates through
 	// its own DSN — it never touches any cloud — so it needs no cloud session
@@ -572,6 +573,7 @@ func runDelete(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	defer closeRegistry(reg)
 
 	if err := ensureAuthenticated(cmd, cloudAuthProviders(spec)...); err != nil {
 		return err

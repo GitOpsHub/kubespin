@@ -40,8 +40,8 @@ page is cobra's usage synopsis, not a runnable command.
 
 ## Project status
 
-**Every command is implemented: `apply`, `delete`, `login`, `status`, and
-`logout`.** Nothing in the CLI is a stub.
+**Every command is implemented: `apply`, `delete`, `list`, `info`, `login`,
+`status`, and `logout`.** Nothing in the CLI is a stub.
 
 - **Unit and fake-based tests**: Core domain models, catalog resolution,
   orchestrator phase state machines, repo provisioners, and cloud provisioners

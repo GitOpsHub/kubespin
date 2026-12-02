@@ -13,7 +13,9 @@ reference for every command lives in [docs/cli/kubespin.md](../cli/kubespin.md)
 | [config.go](#configgo) | (global flags) | Resolves `Config` (flags > env > file > defaults) via viper. |
 | [spec.go](#specgo) | `apply`, `delete` (spec building) | Builds a `core.ClusterSpec` from `--spec`/flags for `apply`/`delete`. |
 | [apply.go](#applygo--apply-and-delete) | `apply`, `delete` | Reaches `internal/orchestrator`, the cloud provisioners, `internal/repo`, `internal/catalog`, `internal/registry`. |
-| [registry.go](#registrygo) | `apply`, `delete` (registry connection) | `registryPrereqs`: resolves config and connects to the cluster registry. |
+| [list.go](#listgo) | `list` | Queries `registry.List` read-only (`table`, `json`, `yaml`) with `--provider` and `--phase` filters. |
+| [info.go](#infogo) | `info` | Queries `registry.Get` and `registry.GetArgoCDAccess` read-only, masking the Argo CD password unless `--show-password` is set. |
+| [registry.go](#registrygo) | `apply`, `delete`, `list`, `info` (registry connection) | `registryPrereqs` / `registryReadOnlyPrereqs`: resolves config and connects to the cluster registry. |
 | [login.go](#logingo--login-status-logout) | `login`, `status`, `logout` | Operator-facing cloud auth via `internal/auth`, plus the `apply`/`delete` preflight. |
 
 ## `root.go`
@@ -37,7 +39,7 @@ func LoggerFrom(ctx context.Context) *slog.Logger
 ```
 
 - **Behavior:**
-    - `NewRootCommand() *cobra.Command` — assembles the full tree: `apply`, `delete`, `login`, `status`, `logout`. Registers global persistent flags via `registerGlobalFlags` (from `config.go`) and sets the version template to just the version string.
+    - `NewRootCommand() *cobra.Command` — assembles the full tree: `apply`, `delete`, `list`, `info`, `login`, `status`, `logout`. Registers global persistent flags via `registerGlobalFlags` (from `config.go`) and sets the version template to just the version string.
     - `ConfigFrom(ctx) (*Config, bool)` — retrieves the `*Config` stashed by `PersistentPreRunE`; `ok` is `false` if called outside a command run (e.g. in a test that skips the root command).
     - `LoggerFrom(ctx) *slog.Logger` — retrieves the logger, falling back to `slog.Default()` so callers never nil-check.
 - **Calls into:** `config.go` (`LoadConfig`, `registerGlobalFlags`); attaches subcommands built in `apply.go` and `login.go`.

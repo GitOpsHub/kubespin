@@ -105,17 +105,22 @@ func ReconcileAddons(ctx context.Context, rp Provisioner, spec core.ClusterSpec,
 func reconcile(
 	ctx context.Context, rp Provisioner, spec core.ClusterSpec, profile core.Profile, message string,
 ) (bool, error) {
+	checkout, err := rp.Clone(ctx, spec)
+	if err != nil {
+		return false, fmt.Errorf("reading repository for %s: %w", spec.ID, err)
+	}
+	return reconcileWithCheckout(ctx, rp, checkout, spec, profile, message)
+}
+
+func reconcileWithCheckout(
+	ctx context.Context, rp Provisioner, checkout *Checkout, spec core.ClusterSpec, profile core.Profile, message string,
+) (bool, error) {
 	clusterYAML, addonsYAML, err := Render(spec, profile)
 	if err != nil {
 		return false, err
 	}
 	desiredHash := hashAddons(addonsYAML)
 	desiredClusterHash := hashCluster(clusterYAML)
-
-	checkout, err := rp.Clone(ctx, spec)
-	if err != nil {
-		return false, fmt.Errorf("reading repository for %s: %w", spec.ID, err)
-	}
 
 	currentState, err := loadState(checkout)
 	if err != nil {

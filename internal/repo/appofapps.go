@@ -34,6 +34,29 @@ func hashApps(apps map[string][]byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// ReconcileReady reconciles both cluster.yaml/addons.yaml and the app-of-apps
+// Applications using a single Clone, avoiding redundant repository reads on
+// repeat apply runs.
+func ReconcileReady(
+	ctx context.Context, rp Provisioner, spec core.ClusterSpec, profile core.Profile,
+) (addonsCommitted, appsCommitted bool, err error) {
+	checkout, err := rp.Clone(ctx, spec)
+	if err != nil {
+		return false, false, fmt.Errorf("reading repository for %s: %w", spec.ID, err)
+	}
+
+	addonsCommitted, err = reconcileWithCheckout(ctx, rp, checkout, spec, profile, "kubespin: update cluster.yaml and addons.yaml")
+	if err != nil {
+		return false, false, err
+	}
+
+	appsCommitted, err = reconcileAppOfAppsWithCheckout(ctx, rp, checkout, spec, profile)
+	if err != nil {
+		return addonsCommitted, false, err
+	}
+	return addonsCommitted, appsCommitted, nil
+}
+
 // ReconcileAppOfApps brings a cluster's app-of-apps addon Applications (under
 // argocd.AppsDir) in line with its resolved profile, the same idempotent-diff
 // discipline ReconcileAddons applies to addons.yaml: it commits only when the
@@ -47,6 +70,16 @@ func hashApps(apps map[string][]byte) string {
 // repo-creds Secret is the one piece deliberately never committed: it
 // carries the operator's GitHub token.
 func ReconcileAppOfApps(ctx context.Context, rp Provisioner, spec core.ClusterSpec, profile core.Profile) (bool, error) {
+	checkout, err := rp.Clone(ctx, spec)
+	if err != nil {
+		return false, fmt.Errorf("reading repository for %s: %w", spec.ID, err)
+	}
+	return reconcileAppOfAppsWithCheckout(ctx, rp, checkout, spec, profile)
+}
+
+func reconcileAppOfAppsWithCheckout(
+	ctx context.Context, rp Provisioner, checkout *Checkout, spec core.ClusterSpec, profile core.Profile,
+) (bool, error) {
 	apps, err := argocd.RenderAddonApplications(profile)
 	if err != nil {
 		return false, fmt.Errorf("rendering app-of-apps for %s: %w", spec.ID, err)
@@ -67,11 +100,6 @@ func ReconcileAppOfApps(ctx context.Context, rp Provisioner, spec core.ClusterSp
 	}
 	desired[RootApplicationFile] = rootApp
 	desiredHash := hashApps(desired)
-
-	checkout, err := rp.Clone(ctx, spec)
-	if err != nil {
-		return false, fmt.Errorf("reading repository for %s: %w", spec.ID, err)
-	}
 
 	currentState, err := loadState(checkout)
 	if err != nil {
