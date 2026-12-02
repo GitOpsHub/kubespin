@@ -301,3 +301,16 @@ func logResults(logger *slog.Logger, results []auth.Result)
 Command construction (`newLoginCommand`/`newStatusCommand`/`newLogoutCommand`)
 declares a local `--only` flag (comma-separated provider names) plus, on
 `login` only, `--force` to re-authenticate even when a session looks valid.
+
+## `list.go`
+
+`newListCommand` queries `registry.List` through `registryReadOnlyPrereqs`
+(so schema migrations are never run) with optional `--provider` and `--phase`
+filters, rendering a `table`, `json`, or `yaml` output.
+
+## `info.go`
+
+`newInfoCommand` queries `registry.Get` and `registry.GetArgoCDAccess` through
+`registryReadOnlyPrereqs` for a single `--cluster-id`. By default the captured
+Argo CD password is masked as `********`; `--show-password` prints it in plain
+text.

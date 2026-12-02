@@ -514,3 +514,20 @@ func loadState(checkout *Checkout) (state, error)
   zero `state` if none exists yet (first apply).
 
 </details>
+
+## appofapps.go
+
+### `ReconcileReady`
+
+<details>
+<summary>Signature</summary>
+
+```go
+func ReconcileReady(ctx context.Context, rp Provisioner, spec core.ClusterSpec, profile core.Profile) (addonsCommitted, appsCommitted bool, err error)
+```
+
+- **Behavior** — clones the cluster repository once and reconciles both
+  `cluster.yaml`/`addons.yaml` and `apps/*.yaml` against that single `Checkout`,
+  avoiding a duplicate `Clone` on repeat `apply` runs.
+
+</details>

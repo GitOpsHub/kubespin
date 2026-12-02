@@ -43,6 +43,9 @@ jobs:
           make docs
           git diff --exit-code -- docs/cli
 
+      - name: Vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -69,6 +72,8 @@ jobs:
             goarch: amd64
           - goos: linux
             goarch: arm64
+          - goos: darwin
+            goarch: amd64
           - goos: darwin
             goarch: arm64
     steps:
