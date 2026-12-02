@@ -12,6 +12,18 @@ Do not hand-edit past entries.
 
 ## [Unreleased]
 
+## [v1.6.0] - 2026-12-02
+### Added
+- Add list and info CLI commands for cluster registry inspection
+
+### Changed
+- Add security workflow job for vulnerability checks
+- Add vulnerability check and darwin/amd64 build target to CI and release workflows
+- Avoid overly verbose descriptions or unnecessary details.
+- Fail only on unignored called vulnerabilities
+- Update dependencies to latest versions in go.mod and go.sum
+
+
 ## [v1.5.0] - 2026-09-27
 ### Added
 - Enforce namespace isolation for addons and update related logic
