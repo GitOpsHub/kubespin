@@ -1,0 +1,7 @@
+# Advisories the CI security job tolerates. One OSV ID per line; `#` starts a
+# comment. Each entry needs a reason and should be removed once a fix lands.
+
+# golang.org/x/crypto/openpgp is deprecated with no fix. Helm v3 imports it for
+# chart provenance checks, which kubespin never enables (internal/argocd sets
+# no Verify), so the code is linked but never executed. Drop with Helm v4.
+GO-2026-5932

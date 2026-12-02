@@ -53,7 +53,16 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: true
       - name: Vulnerability check
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@latest -format json ./... > vuln.json
+          # Fail only on called vulnerabilities not listed in .govulncheck-ignore.
+          sed 's/#.*//; s/[[:space:]]//g; /^$/d' .govulncheck-ignore > ignore.txt
+          jq -r 'select(.finding != null and .finding.trace[0].function != null) | .finding.osv' vuln.json \
+            | sort -u | grep -vxF -f ignore.txt > unexpected.txt || true
+          if [ -s unexpected.txt ]; then
+            echo "::error::Unignored vulnerabilities: $(paste -sd' ' unexpected.txt)"
+            exit 1
+          fi
 
   test:
     runs-on: ubuntu-latest
