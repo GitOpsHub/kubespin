@@ -429,9 +429,9 @@ increase — deleting one frees a slot immediately.
 
 ## Tear down
 
-Repositories are archived, never deleted — see
-[Architecture](architecture.md) for why delete is a reverse teardown rather
-than the inverse of a Terraform destroy.
+Repositories are deleted once cloud teardown succeeds so the cluster ID is free
+to reuse — see [Architecture](architecture.md) for why delete is a reverse
+teardown rather than the inverse of a Terraform destroy.
 
 ```bash
 # Interactive: prompts to type the cluster ID to confirm

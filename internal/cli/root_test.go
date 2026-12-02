@@ -27,7 +27,7 @@ func TestRootHelpListsEveryCommand(t *testing.T) {
 		t.Fatalf("--help returned %v", err)
 	}
 
-	for _, want := range []string{"apply", "delete", "login", "status", "logout"} {
+	for _, want := range []string{"apply", "delete", "list", "info", "login", "status", "logout"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help output is missing the %q command:\n%s", want, out)
 		}

@@ -1,7 +1,7 @@
 # internal/repo
 
 `internal/repo` manages each cluster's own GitHub repository — the
-`Provisioner` that `apply`/`delete` use to create, read, update, and archive
+`Provisioner` that `apply`/`delete` use to create, read, update, and delete
 it. It reaches GitHub entirely through the REST and Git Data APIs
 (`github.com/google/go-github`), never a literal `git clone`/`git push`, so a
 multi-file update lands as one atomic commit (create tree → create commit →
@@ -22,7 +22,7 @@ on.
 | [`WithLogger`](#option-and-withlogger) | Function | provisioner.go | Overrides the default `slog.Default()` logger |
 | [`NewProvisioner`](#newprovisioner) | Function | provisioner.go | Builds a `Provisioner` over a given `Clients` |
 | [`Memory`](#memory) | Struct | memory.go | In-memory `Provisioner`, for tests |
-| [`Memory.Archived`](#memory) | Method | memory.go | Test-only visibility into archive state |
+| [`Memory.Deleted`](#memory) | Method | memory.go | Test-only visibility into delete state |
 | [`NewMemory`](#newmemory) | Function | memory.go | Builds an in-memory `Provisioner` |
 | [`Clients`](#clients) | Struct | repo.go | Bundles go-github clients scoped to one org |
 | [`NewClients`](#newclients) | Function | repo.go | Builds a real GitHub client |
@@ -31,6 +31,7 @@ on.
 | [`Seed`](#seed) | Function | seed.go | Creates and seeds a cluster's repo on first `apply` |
 | [`ReconcileAddons`](#reconcileaddons) | Function | seed.go | Brings `addons.yaml` in line with the resolved profile |
 | [`ReconcileAppOfApps`](#reconcileappofapps) | Function | appofapps.go | Syncs app-of-apps addon Applications |
+| [`ReconcileReady`](#reconcileready) | Function | appofapps.go | Reconciles `addons.yaml` and `apps/*.yaml` in a single `Clone` |
 
 ## repo.go
 
@@ -142,7 +143,7 @@ const codeownersTeam = "@GitOpsHub/platform-team"
 func notFound(resp *github.Response) bool
 ```
 - True when a go-github response is a 404 — the shared way `Exists`,
-  `Clone`, and `Archive` distinguish "genuinely absent" from a real API
+  `Clone`, and `Delete` distinguish "genuinely absent" from a real API
   error.
 
 </details>
@@ -160,7 +161,7 @@ type Provisioner interface {
     Create(ctx context.Context, spec core.ClusterSpec) error
     Clone(ctx context.Context, spec core.ClusterSpec) (*Checkout, error)
     Push(ctx context.Context, checkout *Checkout, files map[string][]byte, message string) (bool, error)
-    Archive(ctx context.Context, spec core.ClusterSpec) error
+    Delete(ctx context.Context, spec core.ClusterSpec) error
     RepoURL(ctx context.Context, spec core.ClusterSpec) (string, error)
     Credentials() (username, password string)
 }
@@ -193,10 +194,9 @@ type Provisioner interface {
   Git tree (via a `TreeEntry` with a `nil` SHA) and from the
   in-memory `Checkout`. Paths not mentioned in `files` are left
   untouched.
-- **`Archive`** — archives the repository rather than deleting it, so
-  its history survives teardown. Idempotent: archiving an
-  already-archived or never-created repository is a no-op, so a retried
-  teardown converges instead of failing.
+- **`Delete`** — deletes the repository so the cluster ID is free to
+  reuse. Idempotent: deleting an absent or never-created repository is a
+  no-op, so a retried teardown converges instead of failing.
 - **`RepoURL`** — the repository's clone URL, what `internal/argocd`'s
   root Application manifest points Argo CD's repo-server at. Must be a
   URL the repo-server can actually clone, not merely an identifier.
@@ -378,12 +378,12 @@ func hashApps(files map[string][]byte) string
 
 ```go
 type Memory struct {
-    mu       sync.Mutex
-    repos    map[string]map[string][]byte // repo name -> path -> content
-    archived map[string]bool
+    mu      sync.Mutex
+    repos   map[string]map[string][]byte // repo name -> path -> content
+    deleted map[string]bool
 }
 
-func (m *Memory) Archived(spec core.ClusterSpec) bool
+func (m *Memory) Deleted(spec core.ClusterSpec) bool
 ```
 - **Purpose** — every component built on `Provisioner` — the
   orchestrator above all — is testable without a GitHub token or a live
@@ -397,8 +397,8 @@ func (m *Memory) Archived(spec core.ClusterSpec) bool
   renders it into a manifest a real Argo CD would clone from.
 - **`Credentials`** — returns an obviously-fake credential pair
   (`"x-access-token", "fake-token"`) matching `RepoURL`'s fake host.
-- **`Archived`** — test-only visibility into archive state that
-  `Archive` itself doesn't expose, mirroring how this codebase's other
+- **`Deleted`** — test-only visibility into delete state that
+  `Delete` itself doesn't expose, mirroring how this codebase's other
   fakes expose their calls for assertions.
 - **Deletion via nil content** — `Push` honours the same nil-as-deletion
   convention as `githubProvisioner`: a `nil` value in `files` deletes
@@ -417,7 +417,7 @@ func (m *Memory) Archived(spec core.ClusterSpec) bool
 func NewMemory() *Memory
 ```
 - **Behavior** — builds an in-memory `Provisioner` with empty `repos`
-  and `archived` maps.
+  and `deleted` maps.
 
 </details>
 
@@ -512,5 +512,22 @@ func loadState(checkout *Checkout) (state, error)
   `AddonsHash`.
 - **`loadState`** — reads `.state.yaml` off a `Checkout`, or returns a
   zero `state` if none exists yet (first apply).
+
+</details>
+
+## appofapps.go
+
+### `ReconcileReady`
+
+<details>
+<summary>Signature</summary>
+
+```go
+func ReconcileReady(ctx context.Context, rp Provisioner, spec core.ClusterSpec, profile core.Profile) (addonsCommitted, appsCommitted bool, err error)
+```
+
+- **Behavior** — clones the cluster repository once and reconciles both
+  `cluster.yaml`/`addons.yaml` and `apps/*.yaml` against that single `Checkout`,
+  avoiding a duplicate `Clone` on repeat `apply` runs.
 
 </details>

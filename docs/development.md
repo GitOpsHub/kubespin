@@ -158,10 +158,11 @@ viper's flag binding is easiest to get wrong on.
 
 `.github/workflows/ci.yml` runs on every pull request:
 
-- **lint** — golangci-lint, plus checks that `go mod tidy` and `make docs` were
+- **lint** — golangci-lint, `govulncheck`, plus checks that `go mod tidy` and `make docs` were
   run and committed
 - **test** — race-enabled unit tests with coverage
-- **build** — linux/amd64, linux/arm64, darwin/arm64
+- **build** — `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`
+- **docs** (`.github/workflows/docs.yml`) — builds the Docusaurus site on every PR and push touching `docs/` or `website/`, deploying to GitHub Pages on `main`
 
 `.github/workflows/integration.yml` runs nightly against a Postgres service
 container, and against real AWS via OIDC once `AWS_INTEGRATION_ROLE_ARN` is
@@ -194,9 +195,11 @@ If nothing warrants a release, the workflow is a no-op. Otherwise it:
    grouped into Added/Fixed/Changed (`internal/tools/changeloggen`, the same
    generated-not-hand-written pattern as `internal/tools/docsgen`)
 2. commits that as `chore(release): vX.Y.Z`, tags it, and pushes both to `main`
-3. builds `linux/amd64`, `linux/arm64`, and `darwin/arm64` binaries
+3. builds `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64` binaries plus `checksums.txt` (SHA-256)
 4. publishes a GitHub Release with the new changelog section as its notes and
-   the binaries attached
+   the tarballs and `checksums.txt` attached
+
+You can also trigger `.github/workflows/release.yml` manually via `workflow_dispatch` (with `dry_run: true` to preview the next version and release notes in the workflow summary without tagging or pushing).
 
 `CHANGELOG.md` is generated per version and should never be hand-edited past
 entries — write commit subjects that read well as changelog bullets instead.

@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/go-github/v75/github"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/GitOpsHub/kubespin/internal/argocd"
 	"github.com/GitOpsHub/kubespin/internal/core"
@@ -141,13 +143,14 @@ func (p *githubProvisioner) Exists(ctx context.Context, spec core.ClusterSpec) (
 func (p *githubProvisioner) Create(ctx context.Context, spec core.ClusterSpec) error {
 	n := names{spec}
 
-	exists, err := p.Exists(ctx, spec)
-	if err != nil {
-		return err
-	}
-
 	var branch string
-	if !exists {
+	repository, resp, err := p.c.repo.Get(ctx, p.c.org, n.repoName())
+	switch {
+	case err == nil:
+		branch = repository.GetDefaultBranch()
+		p.logger.Info("Repository Already Exists",
+			"cluster", spec.ID, "repo", n.repoName(), "branch", branch)
+	case notFound(resp):
 		created, _, err := p.c.repo.Create(ctx, p.c.org, &github.Repository{
 			Name:     github.Ptr(n.repoName()),
 			Private:  github.Ptr(true),
@@ -161,14 +164,8 @@ func (p *githubProvisioner) Create(ctx context.Context, spec core.ClusterSpec) e
 		branch = created.GetDefaultBranch()
 		p.logger.Info("Created Repository",
 			"cluster", spec.ID, "repo", n.repoName(), "branch", branch)
-	} else {
-		repository, _, err := p.c.repo.Get(ctx, p.c.org, n.repoName())
-		if err != nil {
-			return fmt.Errorf("reading repository %s: %w", n.repoName(), err)
-		}
-		branch = repository.GetDefaultBranch()
-		p.logger.Info("Repository Already Exists",
-			"cluster", spec.ID, "repo", n.repoName(), "branch", branch)
+	default:
+		return fmt.Errorf("reading repository %s: %w", n.repoName(), err)
 	}
 
 	if err := p.protectBranch(ctx, n, branch); err != nil {
@@ -307,43 +304,69 @@ func (p *githubProvisioner) cloneBranch(ctx context.Context, spec core.ClusterSp
 		files:         map[string][]byte{},
 	}
 
-	for _, path := range []string{ClusterFile, AddonsFile, StateFile, RootApplicationFile, "CODEOWNERS"} {
-		content, _, resp, err := p.c.repo.GetContents(ctx, p.c.org, n.repoName(), path,
-			&github.RepositoryContentGetOptions{Ref: branch})
-		if err != nil {
-			if notFound(resp) {
-				continue
+	var (
+		mu       sync.Mutex
+		appPaths []string
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(8)
+
+	fetchInto := func(group *errgroup.Group, groupCtx context.Context, path string) {
+		group.Go(func() error {
+			data, ok, err := p.fetchFileContent(groupCtx, n, branch, path)
+			if err != nil || !ok {
+				return err
 			}
-			return nil, fmt.Errorf("reading %s from %s: %w", path, n.repoName(), err)
-		}
-		decoded, err := content.GetContent()
-		if err != nil {
-			return nil, fmt.Errorf("decoding %s from %s: %w", path, n.repoName(), err)
-		}
-		checkout.files[path] = []byte(decoded)
+			mu.Lock()
+			checkout.files[path] = data
+			mu.Unlock()
+			return nil
+		})
 	}
 
-	appPaths, err := p.listAppsDir(ctx, n, branch)
-	if err != nil {
-		return nil, err
+	for _, path := range []string{ClusterFile, AddonsFile, StateFile, RootApplicationFile, "CODEOWNERS"} {
+		fetchInto(g, gctx, path)
 	}
-	for _, path := range appPaths {
-		content, _, resp, err := p.c.repo.GetContents(ctx, p.c.org, n.repoName(), path,
-			&github.RepositoryContentGetOptions{Ref: branch})
+	g.Go(func() error {
+		paths, err := p.listAppsDir(gctx, n, branch)
 		if err != nil {
-			if notFound(resp) {
-				continue
-			}
-			return nil, fmt.Errorf("reading %s from %s: %w", path, n.repoName(), err)
+			return err
 		}
-		decoded, err := content.GetContent()
-		if err != nil {
-			return nil, fmt.Errorf("decoding %s from %s: %w", path, n.repoName(), err)
+		appPaths = paths
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return nil, fmt.Errorf("cloning %s: %w", n.repoName(), err)
+	}
+
+	if len(appPaths) > 0 {
+		g2, gctx2 := errgroup.WithContext(ctx)
+		g2.SetLimit(8)
+		for _, path := range appPaths {
+			fetchInto(g2, gctx2, path)
 		}
-		checkout.files[path] = []byte(decoded)
+		if err := g2.Wait(); err != nil {
+			return nil, fmt.Errorf("cloning %s apps: %w", n.repoName(), err)
+		}
 	}
 
 	return checkout, nil
+}
+
+func (p *githubProvisioner) fetchFileContent(ctx context.Context, n names, branch, path string) ([]byte, bool, error) {
+	content, _, resp, err := p.c.repo.GetContents(ctx, p.c.org, n.repoName(), path,
+		&github.RepositoryContentGetOptions{Ref: branch})
+	if err != nil {
+		if notFound(resp) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("reading %s from %s: %w", path, n.repoName(), err)
+	}
+	decoded, err := content.GetContent()
+	if err != nil {
+		return nil, false, fmt.Errorf("decoding %s from %s: %w", path, n.repoName(), err)
+	}
+	return []byte(decoded), true, nil
 }
 
 // listAppsDir lists the app-of-apps directory's current files, so cloneBranch
@@ -433,7 +456,11 @@ func (p *githubProvisioner) Push(
 
 		p.logger.Warn("Branch Advanced, Retrying Push",
 			"repo", n.repoName(), "branch", checkout.branch, "attempt", attempt)
-		time.Sleep(pushRetryBackoff * time.Duration(attempt))
+		select {
+		case <-ctx.Done():
+			return false, fmt.Errorf("waiting to retry push to %s: %w", n.repoName(), ctx.Err())
+		case <-time.After(pushRetryBackoff * time.Duration(attempt)):
+		}
 
 		ref, _, err := p.c.git.GetRef(ctx, p.c.org, n.repoName(), "heads/"+checkout.branch)
 		if err != nil {

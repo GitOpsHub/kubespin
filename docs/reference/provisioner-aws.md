@@ -495,6 +495,19 @@ func record(change *provisioner.Change, detail string) // no-op if change is nil
 
 </details>
 
+## instancetypes.go
+
+<details>
+<summary>Signature</summary>
+
+```go
+func (p *ClusterProvisioner) resolveAutoInstanceTypes(ctx context.Context, spec core.ClusterSpec) ([]string, error)
+```
+
+- **Behavior:** Queries `ec2:DescribeSpotPriceHistory` across the availability zones of `spec.Subnets` and selects up to 6 of the cheapest 2 vCPU / 4 GiB+ Linux/UNIX spot instance types when a node pool specifies `instanceType: auto`.
+
+</details>
+
 ## kubeauth.go — REST config / bearer token minting
 
 <details>

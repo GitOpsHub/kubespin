@@ -43,6 +43,8 @@ See "kubespin <command> --help" for flags and more examples on any command.
 
 * [kubespin apply](kubespin_apply.md) - Create or reconcile a cluster to match its desired state
 * [kubespin delete](kubespin_delete.md) - Decommission a cluster and its supporting resources
+* [kubespin info](kubespin_info.md) - Show registry state and Argo CD access details for a cluster
+* [kubespin list](kubespin_list.md) - List clusters recorded in the cluster registry
 * [kubespin login](kubespin_login.md) - Authenticate to every configured cloud provider
 * [kubespin logout](kubespin_logout.md) - Clear cached sessions for one or more cloud providers
 * [kubespin status](kubespin_status.md) - Show authentication state per cloud provider

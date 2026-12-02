@@ -14,6 +14,7 @@
 | [`NewRecord`](#record) | func | registry.go | Builds a `PhasePending` record from a validated `ClusterSpec`, `Version` seeded at 1. |
 | [Sentinel errors](#sentinel-errors) | vars | registry.go | `ErrNotFound`, `ErrAlreadyExists`, `ErrVersionConflict`, `ErrLeaseHeld`, `ErrLeaseLost`. |
 | [`Postgres`](#postgres) | struct | postgres.go | Production `Registry`, backed by a Postgres `fleet_registry` table it creates and migrates itself. |
+| [`Postgres.Close`](#postgres) | method | postgres.go | Closes the underlying `*sql.DB` connection pool. |
 | [`Option`](#option-and-withlogger) | type (func) | postgres.go | Functional option for `NewPostgres`. |
 | [`WithLogger`](#option-and-withlogger) | func | postgres.go | `Option` that overrides the logger used by `Postgres`. |
 | [`WithConnectionPool`](#withconnectionpool) | func | postgres.go | `Option` that overrides the default connection-pool bounds (max open/idle conns and lifetime). |

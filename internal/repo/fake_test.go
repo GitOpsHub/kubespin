@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-github/v75/github"
@@ -24,6 +25,7 @@ import (
 // at one tree, and a ref points at one commit. GetContents reads through a
 // ref to its commit's tree, exactly as the real Contents API would.
 type fakeGitHub struct {
+	mu    sync.Mutex
 	calls []string
 
 	repos       map[string]*github.Repository
@@ -81,6 +83,8 @@ func resp404() *github.Response {
 // --- Repositories ---
 
 func (f *fakeGitHub) Get(_ context.Context, owner, repoName string) (*github.Repository, *github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("Get")
 	r, ok := f.repos[key(owner, repoName)]
 	if !ok {
@@ -90,6 +94,8 @@ func (f *fakeGitHub) Get(_ context.Context, owner, repoName string) (*github.Rep
 }
 
 func (f *fakeGitHub) Create(_ context.Context, org string, in *github.Repository) (*github.Repository, *github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("Create")
 	name := in.GetName()
 	if _, ok := f.repos[key(org, name)]; ok {
@@ -112,6 +118,8 @@ func (f *fakeGitHub) Create(_ context.Context, org string, in *github.Repository
 func (f *fakeGitHub) Edit(
 	_ context.Context, owner, repoName string, patch *github.Repository,
 ) (*github.Repository, *github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("Edit")
 	r, ok := f.repos[key(owner, repoName)]
 	if !ok {
@@ -124,6 +132,8 @@ func (f *fakeGitHub) Edit(
 }
 
 func (f *fakeGitHub) Delete(_ context.Context, owner, repoName string) (*github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("Delete")
 	k := key(owner, repoName)
 	if _, ok := f.repos[k]; !ok {
@@ -145,6 +155,8 @@ func (f *fakeGitHub) Delete(_ context.Context, owner, repoName string) (*github.
 func (f *fakeGitHub) GetContents(
 	_ context.Context, owner, repoName, path string, opts *github.RepositoryContentGetOptions,
 ) (*github.RepositoryContent, []*github.RepositoryContent, *github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("GetContents")
 
 	branch := "main"
@@ -184,6 +196,8 @@ func (f *fakeGitHub) GetContents(
 func (f *fakeGitHub) UpdateBranchProtection(
 	_ context.Context, owner, repoName, branch string, preq *github.ProtectionRequest,
 ) (*github.Protection, *github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("UpdateBranchProtection")
 	if f.protectionErr != nil {
 		return nil, nil, f.protectionErr
@@ -195,6 +209,8 @@ func (f *fakeGitHub) UpdateBranchProtection(
 // --- Git Data ---
 
 func (f *fakeGitHub) GetRef(_ context.Context, owner, repoName, ref string) (*github.Reference, *github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("GetRef")
 	sha, ok := f.refs[key(owner, repoName)+"/"+ref]
 	if !ok {
@@ -204,6 +220,8 @@ func (f *fakeGitHub) GetRef(_ context.Context, owner, repoName, ref string) (*gi
 }
 
 func (f *fakeGitHub) GetCommit(_ context.Context, _, _, sha string) (*github.Commit, *github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("GetCommit")
 	c, ok := f.commits[sha]
 	if !ok {
@@ -215,6 +233,8 @@ func (f *fakeGitHub) GetCommit(_ context.Context, _, _, sha string) (*github.Com
 func (f *fakeGitHub) CreateTree(
 	_ context.Context, _, _, baseTree string, entries []*github.TreeEntry,
 ) (*github.Tree, *github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("CreateTree")
 
 	merged := map[string]string{}
@@ -237,6 +257,8 @@ func (f *fakeGitHub) CreateTree(
 func (f *fakeGitHub) CreateCommit(
 	_ context.Context, _, _ string, commit github.Commit, _ *github.CreateCommitOptions,
 ) (*github.Commit, *github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("CreateCommit")
 	sha := f.genSHA()
 	commit.SHA = github.Ptr(sha)
@@ -247,6 +269,8 @@ func (f *fakeGitHub) CreateCommit(
 func (f *fakeGitHub) UpdateRef(
 	_ context.Context, owner, repoName, ref string, updateRef github.UpdateRef,
 ) (*github.Reference, *github.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("UpdateRef")
 	f.refs[key(owner, repoName)+"/"+ref] = updateRef.SHA
 	return &github.Reference{Ref: github.Ptr("refs/" + ref), Object: &github.GitObject{SHA: github.Ptr(updateRef.SHA)}}, ok200(), nil

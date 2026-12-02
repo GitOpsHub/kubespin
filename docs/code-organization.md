@@ -10,11 +10,11 @@ see the [code reference](reference/index.md).
 ```text
 cmd/kubespin/                 main() — delegates entirely to internal/cli.NewRootCommand
 
-internal/cli/                 cobra command tree: apply, delete, login, status, logout
+internal/cli/                 cobra command tree: apply, delete, list, info, login, status, logout
 internal/core/                shared domain types: ClusterID, ClusterSpec, ClusterSize, Profile, AddonRef, Access, NodePool
 internal/auth/                operator-facing cloud auth: shells out to aws/gcloud/az
 internal/provisioner/{aws,gcp,azure}   ClusterProvisioner + NetworkProvisioner impls (EKS/GKE/AKS)
-internal/repo/                RepoProvisioner over GitHub Enterprise (go-github): Exists/Create/Clone/Push/Archive
+internal/repo/                RepoProvisioner over GitHub Enterprise (go-github): Exists/Create/Clone/Push/Delete
 internal/registry/            cluster registry client + lease/locking
 internal/catalog/             size resolution (small/medium/large, fully builtin) + per-cluster override patches
 internal/argocd/              app-of-apps manifest rendering, ingress/Gateway access-mode templating, Argo CD install

@@ -223,25 +223,14 @@ func ReadyReconcile(
 			return fmt.Errorf("reconciling argocd release for %s: %w", spec.ID, err)
 		}
 
-		committed, err := repo.ReconcileAddons(ctx, repoProv, spec, profile)
+		// addons.yaml and apps/*.yaml are reconciled together from a single
+		// repository Clone so a no-change apply halves its GitHub API calls.
+		committed, appsCommitted, err := repo.ReconcileReady(ctx, repoProv, spec, profile)
 		if err != nil {
-			return fmt.Errorf("reconciling addons for %s: %w", spec.ID, err)
+			return fmt.Errorf("reconciling repository for %s: %w", spec.ID, err)
 		}
 		if committed {
 			logger.Info("Committed Addon Changes", "cluster", spec.ID, "size", spec.Size)
-		}
-
-		// addons.yaml above is the informational record of the resolved
-		// profile; apps/*.yaml is what Argo CD's app-of-apps root Application
-		// actually watches and syncs from. Without also reconciling this, an
-		// override on any Argo-CD-synced addon (cert-manager, external-dns, ...)
-		// would land in addons.yaml but never reach the Application Argo CD
-		// reads, so it would never sync — installArgoCDStep is the only other
-		// caller of ReconcileAppOfApps, and that runs once, at initial
-		// install.
-		appsCommitted, err := repo.ReconcileAppOfApps(ctx, repoProv, spec, profile)
-		if err != nil {
-			return fmt.Errorf("reconciling app-of-apps for %s: %w", spec.ID, err)
 		}
 		if appsCommitted {
 			logger.Info("Committed App-Of-Apps Changes", "cluster", spec.ID, "size", spec.Size)
