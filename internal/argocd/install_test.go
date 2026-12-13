@@ -52,7 +52,7 @@ func TestInstall_MissingRepositoryIsAnError(t *testing.T) {
 	h := NewHelmInstaller(nil)
 
 	err := h.Install(t.Context(), &restConfigStub, core.AddonRef{
-		Name: "argocd", Chart: "argo-cd", Namespace: Namespace, Version: "10.9.2",
+		Name: "argocd", Chart: "argo-cd", Namespace: Namespace, Version: "10.20.9",
 	})
 	if err == nil {
 		t.Fatal("expected LocateChart to fail without a repository or network access to one")
@@ -136,12 +136,12 @@ func TestUpToDate(t *testing.T) {
 		}
 	}
 	addon := core.AddonRef{
-		Name: "argocd", Chart: "argo-cd", Version: "10.9.2",
+		Name: "argocd", Chart: "argo-cd", Version: "10.20.9",
 		Namespace: Namespace, Values: ServerLoadBalancerValues,
 	}
 
 	t.Run("same chart, version and values", func(t *testing.T) {
-		if !upToDate(deployed("argo-cd", "10.9.2", ServerLoadBalancerValues), addon) {
+		if !upToDate(deployed("argo-cd", "10.20.9", ServerLoadBalancerValues), addon) {
 			t.Error("upToDate = false, want true: an unchanged release must not be upgraded")
 		}
 	})
@@ -150,22 +150,22 @@ func TestUpToDate(t *testing.T) {
 		// The release store hands back numbers as float64; the catalog holds
 		// them as ints. A reflect.DeepEqual would call these different and
 		// upgrade on every apply forever.
-		a := core.AddonRef{Name: "argocd", Chart: "argo-cd", Version: "10.9.2",
+		a := core.AddonRef{Name: "argocd", Chart: "argo-cd", Version: "10.20.9",
 			Values: map[string]any{"replicas": 2}}
-		rel := deployed("argo-cd", "10.9.2", map[string]any{"replicas": float64(2)})
+		rel := deployed("argo-cd", "10.20.9", map[string]any{"replicas": float64(2)})
 		if !upToDate(rel, a) {
 			t.Error("upToDate = false, want true: int/float64 is a round-trip artifact, not a change")
 		}
 	})
 
 	t.Run("version bump", func(t *testing.T) {
-		if upToDate(deployed("argo-cd", "10.9.1", ServerLoadBalancerValues), addon) {
+		if upToDate(deployed("argo-cd", "10.20.8", ServerLoadBalancerValues), addon) {
 			t.Error("upToDate = true, want false: a pinned version change must upgrade")
 		}
 	})
 
 	t.Run("values change", func(t *testing.T) {
-		rel := deployed("argo-cd", "10.9.2", map[string]any{
+		rel := deployed("argo-cd", "10.20.9", map[string]any{
 			"server": map[string]any{"service": map[string]any{"type": "ClusterIP"}},
 		})
 		if upToDate(rel, addon) {
@@ -174,7 +174,7 @@ func TestUpToDate(t *testing.T) {
 	})
 
 	t.Run("release not cleanly deployed", func(t *testing.T) {
-		rel := deployed("argo-cd", "10.9.2", ServerLoadBalancerValues)
+		rel := deployed("argo-cd", "10.20.9", ServerLoadBalancerValues)
 		rel.Info.Status = release.StatusFailed
 		if upToDate(rel, addon) {
 			t.Error("upToDate = true, want false: a failed release must be converged")
@@ -184,7 +184,7 @@ func TestUpToDate(t *testing.T) {
 	t.Run("addon pins no version", func(t *testing.T) {
 		unpinned := addon
 		unpinned.Version = ""
-		if upToDate(deployed("argo-cd", "10.9.2", ServerLoadBalancerValues), unpinned) {
+		if upToDate(deployed("argo-cd", "10.20.9", ServerLoadBalancerValues), unpinned) {
 			t.Error("upToDate = true, want false: 'newest in the repository' cannot be answered from the release")
 		}
 	})

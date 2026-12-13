@@ -213,7 +213,7 @@ var DefaultAddon = core.AddonRef{
     Name:       "argocd",
     Chart:      "argo-cd",
     Repository: "https://argoproj.github.io/argo-helm",
-    Version:    "10.9.2",
+    Version:    "10.20.9",
     Namespace:  installNamespace,
     Values:     ServerLoadBalancerValues,
 }

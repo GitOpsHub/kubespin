@@ -97,7 +97,7 @@ func installArgoCDStep(
 	return func(ctx context.Context, spec core.ClusterSpec, _ registry.Record) error {
 		restConfig, err := restConfigFor(ctx, cloud, spec)
 		if err != nil {
-			return err
+			return fmt.Errorf("building kubernetes client config for %s: %w", spec.ID, err)
 		}
 
 		profile, err := catalog.ResolveForCluster(ctx, resolver, spec)
@@ -217,7 +217,7 @@ func ReadyReconcile(
 		}
 		restConfig, err := restConfigFor(ctx, cloud, spec)
 		if err != nil {
-			return err
+			return fmt.Errorf("building kubernetes client config for %s: %w", spec.ID, err)
 		}
 		if err := installer.Install(ctx, restConfig, addon); err != nil {
 			return fmt.Errorf("reconciling argocd release for %s: %w", spec.ID, err)
