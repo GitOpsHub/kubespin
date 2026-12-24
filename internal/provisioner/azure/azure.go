@@ -6,13 +6,11 @@
 // without credentials, and doubles as the precise permission set an operator
 // has to grant.
 //
-// Azure's control-plane SDK reports long-running operations (cluster create,
-// node pool create, NSG rule create) through a poller returned alongside the
-// initial response. This package never waits on that poller: like AWS's
-// CreateCluster and GKE's CreateCluster, the initial call is what matters —
-// it means the request was accepted — and Describe is what a caller polls
-// afterwards. The narrow interfaces below reflect that by discarding the
-// poller and returning only the error from the request that created it.
+// Azure reports long-running operations through a poller. Creating or deleting
+// a cluster discards it: the request being accepted is what matters, and the
+// caller polls Describe afterwards. Every other write waits for its operation,
+// because the next call depends on it: AKS can refuse a second operation while
+// one is in progress, and a subnet needs its VNet to exist.
 package azure
 
 import (
@@ -20,9 +18,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/authorization/armauthorization/v2"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
@@ -34,6 +35,8 @@ import (
 type clusterAPI interface {
 	Get(ctx context.Context, resourceGroup, name string) (*armcontainerservice.ManagedCluster, error)
 	CreateOrUpdate(ctx context.Context, resourceGroup, name string, cluster armcontainerservice.ManagedCluster) error
+	// Update is CreateOrUpdate for an existing cluster, waiting until it is applied.
+	Update(ctx context.Context, resourceGroup, name string, cluster armcontainerservice.ManagedCluster) error
 	Delete(ctx context.Context, resourceGroup, name string) error
 
 	GetAgentPool(ctx context.Context, resourceGroup, cluster, pool string) (*armcontainerservice.AgentPool, error)
@@ -75,6 +78,7 @@ type Clients struct {
 	cluster        clusterAPI
 	network        networkAPI
 	resourceGroups resourceGroupAPI
+	authorization  authorizationAPI
 
 	logger *slog.Logger
 }
@@ -122,11 +126,17 @@ func NewClients(subscription string, opts ...Option) (*Clients, error) {
 		return nil, fmt.Errorf("building resource groups client: %w", err)
 	}
 
+	assignments, err := armauthorization.NewRoleAssignmentsClient(subscription, cred, nil)
+	if err != nil {
+		return nil, fmt.Errorf("building role assignments client: %w", err)
+	}
+
 	c := &Clients{
 		subscription:   subscription,
 		cluster:        realCluster{clusters: clusters, agentPools: agentPools},
 		network:        realNetwork{vnets: vnets, subnets: subnets},
 		resourceGroups: realResourceGroups{groups: resourceGroups},
+		authorization:  realAuthorization{assignments: assignments},
 		logger:         slog.Default(),
 	}
 	for _, opt := range opts {
@@ -152,6 +162,14 @@ func (r realCluster) Get(ctx context.Context, rg, name string) (*armcontainerser
 func (r realCluster) CreateOrUpdate(ctx context.Context, rg, name string, cluster armcontainerservice.ManagedCluster) error {
 	if _, err := r.clusters.BeginCreateOrUpdate(ctx, rg, name, cluster, nil); err != nil {
 		return fmt.Errorf("aks: create or update cluster %s/%s: %w", rg, name, err)
+	}
+	return nil
+}
+
+func (r realCluster) Update(ctx context.Context, rg, name string, cluster armcontainerservice.ManagedCluster) error {
+	poller, err := r.clusters.BeginCreateOrUpdate(ctx, rg, name, cluster, nil)
+	if err := waitFor(ctx, poller, err); err != nil {
+		return fmt.Errorf("aks: update cluster %s/%s: %w", rg, name, err)
 	}
 	return nil
 }
@@ -187,7 +205,8 @@ func (r realCluster) ListAgentPools(ctx context.Context, rg, cluster string) ([]
 func (r realCluster) CreateOrUpdateAgentPool(
 	ctx context.Context, rg, cluster, pool string, ap armcontainerservice.AgentPool,
 ) error {
-	if _, err := r.agentPools.BeginCreateOrUpdate(ctx, rg, cluster, pool, ap, nil); err != nil {
+	poller, err := r.agentPools.BeginCreateOrUpdate(ctx, rg, cluster, pool, ap, nil)
+	if err := waitFor(ctx, poller, err); err != nil {
 		return fmt.Errorf("aks: create or update agent pool %s/%s/%s: %w", rg, cluster, pool, err)
 	}
 	return nil
@@ -221,7 +240,8 @@ func (r realNetwork) GetVirtualNetwork(ctx context.Context, rg, name string) (*a
 }
 
 func (r realNetwork) CreateOrUpdateVirtualNetwork(ctx context.Context, rg, name string, vnet armnetwork.VirtualNetwork) error {
-	if _, err := r.vnets.BeginCreateOrUpdate(ctx, rg, name, vnet, nil); err != nil {
+	poller, err := r.vnets.BeginCreateOrUpdate(ctx, rg, name, vnet, nil)
+	if err := waitFor(ctx, poller, err); err != nil {
 		return fmt.Errorf("network: create or update virtual network %s/%s: %w", rg, name, err)
 	}
 	return nil
@@ -236,7 +256,8 @@ func (r realNetwork) GetSubnet(ctx context.Context, rg, vnet, name string) (*arm
 }
 
 func (r realNetwork) CreateOrUpdateSubnet(ctx context.Context, rg, vnet, name string, subnet armnetwork.Subnet) error {
-	if _, err := r.subnets.BeginCreateOrUpdate(ctx, rg, vnet, name, subnet, nil); err != nil {
+	poller, err := r.subnets.BeginCreateOrUpdate(ctx, rg, vnet, name, subnet, nil)
+	if err := waitFor(ctx, poller, err); err != nil {
 		return fmt.Errorf("network: create or update subnet %s/%s/%s: %w", rg, vnet, name, err)
 	}
 	return nil
@@ -280,6 +301,21 @@ func (r realResourceGroups) DeleteResourceGroup(ctx context.Context, name string
 	}
 	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
 		return fmt.Errorf("resources: delete resource group %s: %w", name, err)
+	}
+	return nil
+}
+
+// pollInterval applies when Azure sends no Retry-After.
+const pollInterval = 5 * time.Second
+
+// waitFor blocks until the operation a Begin call started has finished. It
+// takes that call's error too, so callers have one failure path.
+func waitFor[T any](ctx context.Context, poller *runtime.Poller[T], err error) error {
+	if err != nil {
+		return err
+	}
+	if _, err := poller.PollUntilDone(ctx, &runtime.PollUntilDoneOptions{Frequency: pollInterval}); err != nil {
+		return fmt.Errorf("waiting for the operation to finish: %w", err)
 	}
 	return nil
 }

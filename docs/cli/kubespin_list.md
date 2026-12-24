@@ -36,19 +36,19 @@ kubespin list [flags]
 ## Options
 
 ```text
-  -h, --help              help for list
-  -o, --output string     output format: table, json, or yaml (default "table")
-      --phase string      filter by phase: pending, cluster-created, repo-pushed, argocd-installed, ready, decommissioning, decommissioned
-      --provider string   filter by cloud provider: aws, gcp, or azure
+  -h, --help[=true|false]   help for list
+  -o, --output string       output format: table, json, or yaml (default "table")
+      --phase string        filter by phase: pending, cluster-created, repo-pushed, argocd-installed, ready, decommissioning, decommissioned
+      --provider string     filter by cloud provider: aws, gcp, or azure
 ```
 
 ## Options inherited from parent commands
 
 ```text
-      --config string       path to config file (default: $XDG_CONFIG_HOME/kubespin/config.yaml)
-      --dry-run             resolve and report intended changes without performing them
-      --log-format string   log output format: console (aligned columns for a human watching a run, colourised on a terminal), text (slog key=value), or json (default "console")
-      --log-level string    log verbosity: debug, info, warn, error (default "info")
+      --config string          path to config file (default: $XDG_CONFIG_HOME/kubespin/config.yaml)
+      --dry-run[=true|false]   resolve and report intended changes without performing them
+      --log-format string      log output format: console (aligned columns for a human watching a run, colourised on a terminal), text (slog key=value), or json (default "console")
+      --log-level string       log verbosity: debug, info, warn, error (default "info")
 ```
 
 ## See also

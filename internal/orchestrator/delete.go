@@ -64,19 +64,25 @@ func (o *Orchestrator) Delete(ctx context.Context, spec core.ClusterSpec, teardo
 			return rec, leaseFailure(runCtx, fmt.Errorf("marking %s decommissioning: %w", spec.ID, err))
 		}
 		o.logger.Info("Marked Cluster Decommissioning", "cluster", spec.ID)
+	} else {
+		o.logger.Info("Resuming Teardown", "cluster", spec.ID)
 	}
 
+	started := o.now()
 	if err := teardown(runCtx, spec, rec); err != nil {
 		// The phase is deliberately left at decommissioning: a retried delete
 		// resumes teardown rather than believing the cluster is still live.
-		return rec, leaseFailure(runCtx, fmt.Errorf("tearing down %s: %w", spec.ID, err))
+		err = leaseFailure(runCtx, fmt.Errorf("tearing down %s: %w", spec.ID, err))
+		o.logger.Error("Teardown Failed", "cluster", spec.ID, "took", o.now().Sub(started),
+			"next", nextAction(err, "delete", ""), "error", err)
+		return rec, err
 	}
 
 	done, err := o.forget(runCtx, rec)
 	if err != nil {
 		return rec, leaseFailure(runCtx, err)
 	}
-	o.logger.Info("Cluster Decommissioned", "cluster", spec.ID)
+	o.logger.Info("Cluster Decommissioned", "cluster", spec.ID, "took", o.now().Sub(started))
 	return done, nil
 }
 

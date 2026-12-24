@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"cloud.google.com/go/container/apiv1/containerpb"
 	"google.golang.org/grpc/codes"
@@ -18,10 +20,15 @@ import (
 // ClusterProvisioner creates and reconciles GKE clusters.
 type ClusterProvisioner struct {
 	c *Clients
+
+	// pollInterval spaces waitOperation's polls; tests set it to zero.
+	pollInterval time.Duration
 }
 
 // NewClusterProvisioner builds a GKE provisioner over the given clients.
-func NewClusterProvisioner(c *Clients) *ClusterProvisioner { return &ClusterProvisioner{c: c} }
+func NewClusterProvisioner(c *Clients) *ClusterProvisioner {
+	return &ClusterProvisioner{c: c, pollInterval: operationPollInterval}
+}
 
 // Provider identifies this implementation's cloud.
 func (p *ClusterProvisioner) Provider() core.Provider { return core.ProviderGCP }
@@ -80,8 +87,8 @@ func (p *ClusterProvisioner) createCluster(ctx context.Context, spec core.Cluste
 		WorkloadIdentityConfig: &containerpb.WorkloadIdentityConfig{
 			WorkloadPool: p.c.project + ".svc.id.goog",
 		},
-		PrivateClusterConfig:           privateClusterConfig(spec),
-		MasterAuthorizedNetworksConfig: authorizedNetworksConfig(spec),
+		NetworkConfig:               networkConfig(spec),
+		ControlPlaneEndpointsConfig: controlPlaneEndpointsConfig(spec),
 	}
 
 	if spec.Autopilot {
@@ -208,36 +215,57 @@ func (p *ClusterProvisioner) subnetworkNetwork(ctx context.Context, spec core.Cl
 	return fmt.Sprintf("projects/%s/global/networks/%s", p.c.project, netName), nil
 }
 
-// privateClusterConfig translates the access mode into GKE's private cluster
-// settings. AccessPrivate hides even the public endpoint; AccessPublic keeps
-// both endpoints, restricted by authorizedNetworksConfig when CIDRs are given.
-//
-// spec.PublicNodes opts nodes out of EnablePrivateNodes entirely (giving them
-// public IPs), which is what lets network.go skip the Cloud Router/Cloud NAT
-// it would otherwise need to provision unconditionally. It is meant for
-// cost-sensitive dev clusters, not production, and is independent of Access,
-// which governs the control plane endpoint rather than node reachability.
-func privateClusterConfig(spec core.ClusterSpec) *containerpb.PrivateClusterConfig {
-	return &containerpb.PrivateClusterConfig{
-		EnablePrivateNodes:    !spec.PublicNodes,
-		EnablePrivateEndpoint: spec.Access == core.AccessPrivate,
-	}
+// networkConfig keeps node IPs private unless spec.PublicNodes opts out, which
+// is what lets network.go skip the Cloud Router/Cloud NAT it would otherwise
+// need to provision. PublicNodes is meant for cost-sensitive dev clusters, not
+// production, and is independent of Access, which governs the control plane
+// endpoint rather than node reachability.
+func networkConfig(spec core.ClusterSpec) *containerpb.NetworkConfig {
+	private := !spec.PublicNodes
+	return &containerpb.NetworkConfig{DefaultEnablePrivateNodes: &private}
 }
 
-// authorizedNetworksConfig builds the master-authorized-networks config GKE
-// requires whenever a private endpoint is requested — the live API rejects
-// EnablePrivateEndpoint without Enabled set, even with an empty CIDR list
-// (which just means "no networks besides the VPC itself may reach it").
-func authorizedNetworksConfig(spec core.ClusterSpec) *containerpb.MasterAuthorizedNetworksConfig {
-	enable := spec.Access == core.AccessPrivate || (spec.Access == core.AccessPublic && len(spec.AuthorizedCIDRs) > 0)
-	if !enable {
-		return nil
+// controlPlaneEndpointsConfig translates the access mode into GKE's endpoint
+// settings. AccessPrivate turns the public endpoint off; AccessPublic keeps
+// both, restricted to AuthorizedCIDRs when any are given.
+//
+// IP access is enabled explicitly because kubespin connects by IP, and GKE 1.38
+// and later otherwise default to a DNS-only endpoint.
+func controlPlaneEndpointsConfig(spec core.ClusterSpec) *containerpb.ControlPlaneEndpointsConfig {
+	enabled, public := true, spec.Access == core.AccessPublic
+	ip := &containerpb.ControlPlaneEndpointsConfig_IPEndpointsConfig{
+		Enabled:              &enabled,
+		EnablePublicEndpoint: &public,
 	}
-	blocks := make([]*containerpb.MasterAuthorizedNetworksConfig_CidrBlock, 0, len(spec.AuthorizedCIDRs))
-	for _, cidr := range spec.AuthorizedCIDRs {
+	// A private endpoint needs authorized networks on, even with an empty list
+	// (which just means "no networks besides the VPC itself may reach it").
+	if !public || len(spec.AuthorizedCIDRs) > 0 {
+		ip.AuthorizedNetworksConfig = authorizedNetworks(spec.AuthorizedCIDRs)
+	}
+	return &containerpb.ControlPlaneEndpointsConfig{IpEndpointsConfig: ip}
+}
+
+func authorizedNetworks(cidrs []string) *containerpb.MasterAuthorizedNetworksConfig {
+	cidrs = canonicalCIDRs(cidrs)
+	blocks := make([]*containerpb.MasterAuthorizedNetworksConfig_CidrBlock, 0, len(cidrs))
+	for _, cidr := range cidrs {
 		blocks = append(blocks, &containerpb.MasterAuthorizedNetworksConfig_CidrBlock{CidrBlock: cidr})
 	}
 	return &containerpb.MasterAuthorizedNetworksConfig{Enabled: true, CidrBlocks: blocks}
+}
+
+// canonicalCIDRs masks, sorts and dedupes CIDRs, so two spellings of the same
+// allowlist compare equal.
+func canonicalCIDRs(cidrs []string) []string {
+	out := make([]string, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		if prefix, err := netip.ParsePrefix(cidr); err == nil {
+			cidr = prefix.Masked().String()
+		}
+		out = append(out, cidr)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // locate resolves n to wherever the cluster actually lives, discovering it
@@ -271,8 +299,17 @@ func (p *ClusterProvisioner) locate(ctx context.Context, n names) (names, error)
 	if err != nil {
 		return names{}, fmt.Errorf("listing GKE clusters to locate %s: %w", n.spec.ID, err)
 	}
+	inRegion := func(loc string) bool {
+		return loc == n.spec.Region || strings.HasPrefix(loc, n.spec.Region+"-")
+	}
+	var unlabelled string
 	for _, c := range resp.GetClusters() {
-		if c.GetName() == n.cluster() {
+		if c.GetName() != n.cluster() {
+			continue
+		}
+		// A name is unique only within a location, so elsewhere in the project
+		// it may belong to someone else. The label is what makes it this one.
+		if c.GetResourceLabels()["kubespin-cluster"] == n.spec.ID.String() {
 			// Whatever GKE reports here — a zone or a region string — is
 			// exactly what controlPlaneLocation() needs to address it; this
 			// copy is local to the call, never written back to the caller's
@@ -280,6 +317,22 @@ func (p *ClusterProvisioner) locate(ctx context.Context, n names) (names, error)
 			found := n
 			found.located = c.GetLocation()
 			return found, nil
+		}
+		// In the cluster's own region it is more likely ours with the label
+		// stripped, and calling that absent would abandon a running cluster.
+		if inRegion(c.GetLocation()) {
+			unlabelled = c.GetLocation()
+		}
+	}
+	if unlabelled != "" {
+		return names{}, fmt.Errorf("a GKE cluster named %s exists in %s without the label kubespin-cluster=%s; "+
+			"add the label if it is this cluster, or use another --cluster-id", n.cluster(), unlabelled, n.spec.ID)
+	}
+	// An unreachable location is left out of the listing, not reported as an
+	// error, so a cluster there must not be read as already gone.
+	for _, loc := range resp.GetMissingZones() {
+		if inRegion(loc) {
+			return names{}, fmt.Errorf("locating GKE cluster %s: GKE could not list clusters in %s", n.spec.ID, loc)
 		}
 	}
 	// Genuinely absent (or already deleted): fall through to the
@@ -293,21 +346,29 @@ func (p *ClusterProvisioner) Describe(ctx context.Context, spec core.ClusterSpec
 	if err != nil {
 		return provisioner.ClusterState{}, err
 	}
+	state, _, err := p.describe(ctx, n)
+	return state, err
+}
 
+// describe also returns the cluster itself, for reconcileAccess to read the
+// live allowlist from. n must already be located.
+func (p *ClusterProvisioner) describe(
+	ctx context.Context, n names,
+) (provisioner.ClusterState, *containerpb.Cluster, error) {
 	cluster, err := p.c.cluster.GetCluster(ctx, &containerpb.GetClusterRequest{Name: n.clusterPath()})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			// Absent is a normal answer while polling, not an error.
-			return provisioner.ClusterState{Status: provisioner.StatusAbsent}, nil
+			return provisioner.ClusterState{Status: provisioner.StatusAbsent}, nil, nil
 		}
-		return provisioner.ClusterState{}, fmt.Errorf("describing GKE cluster %s: %w", spec.ID, err)
+		return provisioner.ClusterState{}, nil, fmt.Errorf("describing GKE cluster %s: %w", n.spec.ID, err)
 	}
 
 	state := provisioner.ClusterState{
 		Status:    normaliseStatus(cluster.GetStatus()),
 		Endpoint:  cluster.GetEndpoint(),
 		Version:   cluster.GetCurrentMasterVersion(),
-		Access:    accessFrom(cluster.GetPrivateClusterConfig()),
+		Access:    accessFrom(cluster),
 		NetworkID: cluster.GetNetwork(),
 		Autopilot: cluster.GetAutopilot().GetEnabled(),
 	}
@@ -325,12 +386,12 @@ func (p *ClusterProvisioner) Describe(ctx context.Context, spec core.ClusterSpec
 	if state.Status == provisioner.StatusActive && !state.Autopilot {
 		pools, err := p.describeNodePools(ctx, n)
 		if err != nil {
-			return state, err
+			return state, cluster, err
 		}
 		state.NodePools = pools
 	}
 
-	return state, nil
+	return state, cluster, nil
 }
 
 func normaliseStatus(status containerpb.Cluster_Status) provisioner.Status {
@@ -350,16 +411,24 @@ func normaliseStatus(status containerpb.Cluster_Status) provisioner.Status {
 	}
 }
 
-func accessFrom(cfg *containerpb.PrivateClusterConfig) core.Access {
-	// PrivateClusterConfig.EnablePrivateEndpoint is deprecated in favour of
-	// ControlPlaneEndpointsConfig, but it is what CreateCluster/UpdateCluster
-	// above still write, and both remain accepted by the GKE API. Migrating
-	// the whole read/write path is tracked separately rather than folded into
-	// M2 cluster provisioning.
-	if cfg != nil && cfg.GetEnablePrivateEndpoint() { //nolint:staticcheck // see comment above
+// accessFrom and liveAuthorizedNetworks fall back to the deprecated fields for
+// a response that carries only those.
+func accessFrom(cluster *containerpb.Cluster) core.Access {
+	private := cluster.GetPrivateClusterConfig().GetEnablePrivateEndpoint() //nolint:staticcheck // see above
+	if ip := cluster.GetControlPlaneEndpointsConfig().GetIpEndpointsConfig(); ip != nil && ip.EnablePublicEndpoint != nil {
+		private = !ip.GetEnablePublicEndpoint()
+	}
+	if private {
 		return core.AccessPrivate
 	}
 	return core.AccessPublic
+}
+
+func liveAuthorizedNetworks(cluster *containerpb.Cluster) *containerpb.MasterAuthorizedNetworksConfig {
+	if cfg := cluster.GetControlPlaneEndpointsConfig().GetIpEndpointsConfig().GetAuthorizedNetworksConfig(); cfg != nil {
+		return cfg
+	}
+	return cluster.GetMasterAuthorizedNetworksConfig() //nolint:staticcheck // see above
 }
 
 func (p *ClusterProvisioner) describeNodePools(ctx context.Context, n names) ([]core.NodePool, error) {
@@ -397,7 +466,13 @@ func (p *ClusterProvisioner) describeNodePools(ctx context.Context, n names) ([]
 func (p *ClusterProvisioner) Reconcile(ctx context.Context, spec core.ClusterSpec) (provisioner.Change, error) {
 	var change provisioner.Change
 
-	state, err := p.Describe(ctx, spec)
+	// Every call below must address the cluster where it actually lives, not
+	// where spec.Zone/spec.Region imply.
+	n, err := p.locate(ctx, p.names(spec))
+	if err != nil {
+		return change, err
+	}
+	state, cluster, err := p.describe(ctx, n)
 	if err != nil {
 		return change, err
 	}
@@ -405,15 +480,7 @@ func (p *ClusterProvisioner) Reconcile(ctx context.Context, spec core.ClusterSpe
 		return change, fmt.Errorf("%w: %s", provisioner.ErrNotFound, spec.ID)
 	}
 
-	// Describe found the cluster through locate; resolve the same way so every
-	// call below addresses the cluster where it actually lives, not where
-	// spec.Zone/spec.Region imply.
-	n, err := p.locate(ctx, p.names(spec))
-	if err != nil {
-		return change, err
-	}
-
-	accessChange, err := p.reconcileAccess(ctx, n, state)
+	accessChange, err := p.reconcileAccess(ctx, n, state, liveAuthorizedNetworks(cluster))
 	if err != nil {
 		return change, err
 	}
@@ -427,30 +494,89 @@ func (p *ClusterProvisioner) Reconcile(ctx context.Context, spec core.ClusterSpe
 	return change, nil
 }
 
+// reconcileAccess converges the endpoint's access mode and, on a public one,
+// its allowlist. A spec that lists no CIDRs leaves the live allowlist alone:
+// dropping it would open the endpoint to the internet.
+//
+// Both go in DesiredControlPlaneEndpointsConfig because GKE accepts only one
+// ClusterUpdate field per request. Fields left unset there are not changed.
 func (p *ClusterProvisioner) reconcileAccess(
-	ctx context.Context, n names, state provisioner.ClusterState,
+	ctx context.Context, n names, state provisioner.ClusterState, live *containerpb.MasterAuthorizedNetworksConfig,
 ) (provisioner.Change, error) {
 	spec := n.spec
-	if state.Access == spec.Access {
+	public := spec.Access == core.AccessPublic
+	update := &containerpb.ControlPlaneEndpointsConfig_IPEndpointsConfig{}
+	var details []string
+
+	if state.Access != spec.Access {
+		details = append(details, fmt.Sprintf("access %s -> %s", state.Access, spec.Access))
+		update.EnablePublicEndpoint = &public
+		if !public {
+			update.AuthorizedNetworksConfig = authorizedNetworks(nil)
+		}
+	}
+	if public && len(spec.AuthorizedCIDRs) > 0 {
+		var current []string
+		for _, block := range live.GetCidrBlocks() {
+			current = append(current, block.GetCidrBlock())
+		}
+		want := canonicalCIDRs(spec.AuthorizedCIDRs)
+		if !live.GetEnabled() || !slices.Equal(canonicalCIDRs(current), want) {
+			details = append(details, "authorized CIDRs -> "+strings.Join(want, ", "))
+			update.AuthorizedNetworksConfig = authorizedNetworks(want)
+		}
+	}
+	if len(details) == 0 {
 		return provisioner.Change{}, nil
 	}
 
-	_, err := p.c.cluster.UpdateCluster(ctx, &containerpb.UpdateClusterRequest{
+	// The allowlist is replaced whole, so carry over the settings kubespin does
+	// not manage.
+	if cfg := update.AuthorizedNetworksConfig; cfg != nil && live != nil {
+		cfg.GcpPublicCidrsAccessEnabled = live.GcpPublicCidrsAccessEnabled
+		cfg.PrivateEndpointEnforcementEnabled = live.PrivateEndpointEnforcementEnabled
+	}
+
+	op, err := p.c.cluster.UpdateCluster(ctx, &containerpb.UpdateClusterRequest{
 		Name: n.clusterPath(),
 		Update: &containerpb.ClusterUpdate{
-			DesiredPrivateClusterConfig:           privateClusterConfig(spec),
-			DesiredMasterAuthorizedNetworksConfig: authorizedNetworksConfig(spec),
+			DesiredControlPlaneEndpointsConfig: &containerpb.ControlPlaneEndpointsConfig{IpEndpointsConfig: update},
 		},
 	})
-	if err != nil {
-		return provisioner.Change{}, fmt.Errorf("updating access mode for %s: %w", spec.ID, err)
+	if err == nil {
+		err = p.waitOperation(ctx, n, op)
 	}
-	p.c.logger.Info("Updated Access Mode", "from", state.Access, "to", spec.Access)
+	if err != nil {
+		return provisioner.Change{}, fmt.Errorf("updating control plane access for %s: %w", spec.ID, err)
+	}
+	p.c.logger.Info("Updated Control Plane Access", "changes", details)
 
-	return provisioner.Change{
-		Changed: true,
-		Details: []string{fmt.Sprintf("access %s -> %s", state.Access, spec.Access)},
-	}, nil
+	return provisioner.Change{Changed: true, Details: details}, nil
+}
+
+// waitOperation blocks until a GKE operation is done and surfaces its error.
+// GKE rejects a change while another operation on the cluster is in flight, so
+// each step of a reconcile has to finish before the next one starts.
+func (p *ClusterProvisioner) waitOperation(ctx context.Context, n names, op *containerpb.Operation) error {
+	name := op.GetName()
+	for op.GetStatus() != containerpb.Operation_DONE {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for operation %s: %w", name, ctx.Err())
+		case <-time.After(p.pollInterval):
+		}
+		var err error
+		op, err = p.c.cluster.GetOperation(ctx, &containerpb.GetOperationRequest{
+			Name: n.parent() + "/operations/" + name,
+		})
+		if err != nil {
+			return fmt.Errorf("polling operation %s: %w", name, err)
+		}
+	}
+	if e := op.GetError(); e != nil {
+		return fmt.Errorf("operation %s failed: %s", name, e.GetMessage())
+	}
+	return nil
 }
 
 // ensureNodePools creates missing node pools and converges drifted autoscaler
@@ -484,10 +610,13 @@ func (p *ClusterProvisioner) ensureNodePools(
 			continue
 		}
 
-		_, err := p.c.cluster.SetNodePoolAutoscaling(ctx, &containerpb.SetNodePoolAutoscalingRequest{
+		op, err := p.c.cluster.SetNodePoolAutoscaling(ctx, &containerpb.SetNodePoolAutoscalingRequest{
 			Name:        n.nodePoolPath(want.Name),
 			Autoscaling: nodePoolAutoscaling(want),
 		})
+		if err == nil {
+			err = p.waitOperation(ctx, n, op)
+		}
 		if err != nil {
 			return fmt.Errorf("resizing node pool %s: %w", want.Name, err)
 		}
@@ -508,7 +637,7 @@ func (p *ClusterProvisioner) createNodePool(ctx context.Context, n names, pool c
 		return err
 	}
 
-	_, err = p.c.cluster.CreateNodePool(ctx, &containerpb.CreateNodePoolRequest{
+	op, err := p.c.cluster.CreateNodePool(ctx, &containerpb.CreateNodePoolRequest{
 		Parent: n.clusterPath(),
 		NodePool: &containerpb.NodePool{
 			Name:             pool.Name,
@@ -522,6 +651,9 @@ func (p *ClusterProvisioner) createNodePool(ctx context.Context, n names, pool c
 		if status.Code(err) == codes.AlreadyExists {
 			return nil
 		}
+		return fmt.Errorf("creating node pool %s: %w", pool.Name, err)
+	}
+	if err := p.waitOperation(ctx, n, op); err != nil {
 		return fmt.Errorf("creating node pool %s: %w", pool.Name, err)
 	}
 	return nil

@@ -19,11 +19,9 @@ operator must grant.
 - Because of that, a kubespin-managed network (`EnsureNetwork` when
   `spec.Subnets` is empty) always provisions a Cloud Router + Cloud NAT
   alongside the VPC and subnetwork ([`network.go`](https://github.com/GitOpsHub/kubespin/blob/main/internal/provisioner/gcp/network.go)).
-- **GKE's master-authorized-networks allowlist is empty by default**:
-  setting `Access: public` alone does not make the endpoint reachable by
-  anyone, including the operator running `apply` — CIDRs must be supplied
-  via `--authorized-cidrs` for `authorizedNetworksConfig` to enable the
-  allowlist at all ([`cluster.go`](https://github.com/GitOpsHub/kubespin/blob/main/internal/provisioner/gcp/cluster.go)).
+- **A public endpoint is open to the internet by default**: authorized
+  networks are off unless `--authorized-cidrs` is given, in which case the
+  list must include the operator running `apply` ([`cluster.go`](https://github.com/GitOpsHub/kubespin/blob/main/internal/provisioner/gcp/cluster.go)).
 :::
 
 ## Quick reference
@@ -317,18 +315,14 @@ func (p *ClusterProvisioner) Delete(ctx context.Context, spec core.ClusterSpec) 
 <details>
 <summary>Package-level helpers</summary>
 
-- `privateClusterConfig(spec) *containerpb.PrivateClusterConfig` —
-  always sets `EnablePrivateNodes: true`; sets `EnablePrivateEndpoint`
-  only when `spec.Access == core.AccessPrivate`.
-- `authorizedNetworksConfig(spec) *containerpb.MasterAuthorizedNetworksConfig` —
-  returns `nil` unless `spec.Access == core.AccessPublic` and
-  `spec.AuthorizedCIDRs` is non-empty; otherwise GKE's
-  master-authorized-networks allowlist stays enabled-empty by default,
-  blocking every caller including the operator.
-- `accessFrom(cfg *containerpb.PrivateClusterConfig) core.Access` —
-  reads the deprecated but still-honored `EnablePrivateEndpoint` field
-  (migration to `ControlPlaneEndpointsConfig` tracked separately, not
-  folded into M2).
+- `networkConfig(spec) *containerpb.NetworkConfig` — private nodes unless
+  `spec.PublicNodes` is set.
+- `controlPlaneEndpointsConfig(spec) *containerpb.ControlPlaneEndpointsConfig` —
+  turns the public endpoint on only for `core.AccessPublic`, and enables
+  authorized networks for a private cluster or when `spec.AuthorizedCIDRs`
+  is non-empty. A public cluster without CIDRs is open to the internet.
+- `accessFrom(cluster) core.Access` — reads the same fields back, falling
+  back to the deprecated ones for a response that carries only those.
 - `subnetworkNetwork(ctx, spec, subnet) (string, error)` — looks up
   which VPC a given subnetwork belongs to, because GKE's `CreateCluster`
   does not infer `Network` from `Subnetwork` alone (an unset `Network`

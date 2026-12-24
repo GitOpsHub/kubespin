@@ -3,17 +3,26 @@ package gcp
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	"cloud.google.com/go/container/apiv1/containerpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/GitOpsHub/kubespin/internal/core"
 	"github.com/GitOpsHub/kubespin/internal/provisioner"
 )
 
+func testClusterProvisioner(f *fakeGCP) *ClusterProvisioner {
+	p := NewClusterProvisioner(f.clients())
+	p.pollInterval = 0
+	return p
+}
+
 func TestClusterProvisioner_Create_NewCluster(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 	spec := testSpec()
 
 	if err := p.Create(context.Background(), spec); err != nil {
@@ -26,8 +35,18 @@ func TestClusterProvisioner_Create_NewCluster(t *testing.T) {
 	if f.cluster.Name != spec.ID.String() {
 		t.Errorf("cluster name = %q, want %q", f.cluster.Name, spec.ID.String())
 	}
-	if !f.cluster.PrivateClusterConfig.EnablePrivateEndpoint { //nolint:staticcheck // production code still writes this field, see cluster.go
+	ip := f.cluster.GetControlPlaneEndpointsConfig().GetIpEndpointsConfig()
+	if ip.EnablePublicEndpoint == nil || *ip.EnablePublicEndpoint {
 		t.Error("expected a private endpoint for an AccessPrivate spec")
+	}
+	if !ip.GetEnabled() {
+		t.Error("expected IP access to be enabled explicitly")
+	}
+	if !ip.GetAuthorizedNetworksConfig().GetEnabled() {
+		t.Error("expected authorized networks to be enabled with a private endpoint")
+	}
+	if !f.cluster.GetNetworkConfig().GetDefaultEnablePrivateNodes() {
+		t.Error("expected private nodes by default")
 	}
 	if f.cluster.WorkloadIdentityConfig.WorkloadPool != testProject+".svc.id.goog" {
 		t.Errorf("workload pool = %q", f.cluster.WorkloadIdentityConfig.WorkloadPool)
@@ -36,7 +55,7 @@ func TestClusterProvisioner_Create_NewCluster(t *testing.T) {
 
 func TestClusterProvisioner_Create_RegionalByDefault(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 	spec := testSpec()
 
 	if err := p.Create(context.Background(), spec); err != nil {
@@ -51,7 +70,7 @@ func TestClusterProvisioner_Create_RegionalByDefault(t *testing.T) {
 
 func TestClusterProvisioner_Create_ZonalWhenZoneSet(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 	spec := testSpec()
 	spec.Zone = "us-central1-a"
 
@@ -67,7 +86,7 @@ func TestClusterProvisioner_Create_ZonalWhenZoneSet(t *testing.T) {
 
 func TestClusterProvisioner_Create_SpotNodePool(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 	spec := testSpec()
 	spec.NodePools[0].CapacityType = core.CapacityTypeSpot
 	f.activeCluster(spec)
@@ -87,7 +106,7 @@ func TestClusterProvisioner_Create_SpotNodePool(t *testing.T) {
 
 func TestClusterProvisioner_Create_PublicNodesSkipsPrivateNodes(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 	spec := testSpec()
 	spec.PublicNodes = true
 
@@ -95,14 +114,14 @@ func TestClusterProvisioner_Create_PublicNodesSkipsPrivateNodes(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	if f.cluster.PrivateClusterConfig.EnablePrivateNodes { //nolint:staticcheck // production code still writes this field, see cluster.go
-		t.Error("expected EnablePrivateNodes to be false when PublicNodes is set")
+	if private := f.cluster.GetNetworkConfig().DefaultEnablePrivateNodes; private == nil || *private {
+		t.Error("expected DefaultEnablePrivateNodes to be false when PublicNodes is set")
 	}
 }
 
 func TestClusterProvisioner_Create_Idempotent(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 	spec := testSpec()
 
 	if err := p.Create(context.Background(), spec); err != nil {
@@ -115,7 +134,7 @@ func TestClusterProvisioner_Create_Idempotent(t *testing.T) {
 
 func TestClusterProvisioner_Create_AttachesNodePoolsOnceActive(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 	spec := testSpec()
 	f.activeCluster(spec)
 
@@ -130,7 +149,7 @@ func TestClusterProvisioner_Create_AttachesNodePoolsOnceActive(t *testing.T) {
 
 func TestClusterProvisioner_Describe_Absent(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	state, err := p.Describe(context.Background(), testSpec())
 	if err != nil {
@@ -146,7 +165,7 @@ func TestClusterProvisioner_Describe_Active(t *testing.T) {
 	spec := testSpec()
 	f.activeCluster(spec)
 	f.withNodePool(spec.NodePools[0])
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	state, err := p.Describe(context.Background(), spec)
 	if err != nil {
@@ -168,7 +187,7 @@ func TestClusterProvisioner_Reconcile_NoDrift_MakesNoMutatingCalls(t *testing.T)
 	spec := testSpec()
 	f.activeCluster(spec)
 	f.withNodePool(spec.NodePools[0])
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	change, err := p.Reconcile(context.Background(), spec)
 	if err != nil {
@@ -181,23 +200,147 @@ func TestClusterProvisioner_Reconcile_NoDrift_MakesNoMutatingCalls(t *testing.T)
 }
 
 func TestClusterProvisioner_Reconcile_AccessDrift(t *testing.T) {
+	for _, tc := range []struct{ from, to core.Access }{
+		{core.AccessPrivate, core.AccessPublic},
+		{core.AccessPublic, core.AccessPrivate},
+	} {
+		t.Run(string(tc.from)+" to "+string(tc.to), func(t *testing.T) {
+			f := newFakeGCP()
+			spec := testSpec()
+			spec.Access = tc.from
+			f.activeCluster(spec)
+			f.withNodePool(spec.NodePools[0])
+			spec.Access = tc.to
+			p := testClusterProvisioner(f)
+
+			change, err := p.Reconcile(t.Context(), spec)
+			if err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			if !change.Changed {
+				t.Fatal("expected access drift to be reported as a change")
+			}
+			if got := accessFrom(f.cluster); got != tc.to {
+				t.Errorf("access = %s, want %s", got, tc.to)
+			}
+			// Going private needs authorized networks on; going public without
+			// CIDRs must not lift the ones already there.
+			if !liveAuthorizedNetworks(f.cluster).GetEnabled() {
+				t.Error("expected authorized networks to be enabled")
+			}
+
+			f.calls = nil
+			if _, err := p.Reconcile(t.Context(), spec); err != nil {
+				t.Fatalf("second Reconcile: %v", err)
+			}
+			f.assertNoMutations(t)
+		})
+	}
+}
+
+func TestClusterProvisioner_Reconcile_AuthorizedCIDRs(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		live, want []string // nil live: authorized networks are off
+		update     bool
+	}{
+		{"narrowing an open endpoint", nil, []string{"203.0.113.4/32"}, true},
+		{"replacing the list", []string{"198.51.100.0/24"}, []string{"203.0.113.4/32"}, true},
+		{"same list, other spelling", []string{"10.0.0.0/8", "203.0.113.0/24"}, []string{"203.0.113.4/24", "10.0.0.0/8", "10.0.0.0/8"}, false},
+		{"none given keeps the live allowlist", []string{"203.0.113.4/32"}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeGCP()
+			spec := testSpec()
+			spec.Access = core.AccessPublic
+			spec.AuthorizedCIDRs = tc.live
+			f.activeCluster(spec)
+			f.withNodePool(spec.NodePools[0])
+			googleAccess := false
+			if live := liveAuthorizedNetworks(f.cluster); live != nil {
+				live.GcpPublicCidrsAccessEnabled = &googleAccess
+			}
+			spec.AuthorizedCIDRs = tc.want
+
+			change, err := testClusterProvisioner(f).Reconcile(t.Context(), spec)
+			if err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			if change.Changed != tc.update {
+				t.Errorf("Changed = %v, want %v", change.Changed, tc.update)
+			}
+			if !tc.update {
+				f.assertNoMutations(t)
+				return
+			}
+
+			ip := f.lastUpdate.GetDesiredControlPlaneEndpointsConfig().GetIpEndpointsConfig()
+			if ip.EnablePublicEndpoint != nil {
+				t.Error("an allowlist update must not touch the access mode")
+			}
+			cfg := ip.GetAuthorizedNetworksConfig()
+			var got []string
+			for _, block := range cfg.GetCidrBlocks() {
+				got = append(got, block.GetCidrBlock())
+			}
+			if !cfg.GetEnabled() || !slices.Equal(got, tc.want) {
+				t.Errorf("authorized networks = %v, want enabled with %v", cfg, tc.want)
+			}
+			if tc.live != nil && cfg.GcpPublicCidrsAccessEnabled == nil {
+				t.Error("expected settings kubespin does not manage to be carried over")
+			}
+		})
+	}
+}
+
+// GKE runs one operation on a cluster at a time, so an access change must
+// finish before the node pools are touched, and each pool before the next.
+func TestClusterProvisioner_Reconcile_WaitsBetweenOperations(t *testing.T) {
 	f := newFakeGCP()
 	spec := testSpec()
-	spec.Access = core.AccessPublic
 	f.activeCluster(spec)
-	f.cluster.PrivateClusterConfig.EnablePrivateEndpoint = true //nolint:staticcheck // drifted to private; see cluster.go
 	f.withNodePool(spec.NodePools[0])
-	p := NewClusterProvisioner(f.clients())
+	spec.Access = core.AccessPublic
+	spec.NodePools[0].MaxSize++
+	for _, name := range []string{"extra-a", "extra-b"} {
+		spec.NodePools = append(spec.NodePools, core.NodePool{
+			Name: name, InstanceType: "e2-standard-2", MaxSize: 3, DesiredSize: 1,
+		})
+	}
 
-	change, err := p.Reconcile(context.Background(), spec)
+	change, err := testClusterProvisioner(f).Reconcile(t.Context(), spec)
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if !change.Changed {
-		t.Fatal("expected access drift to be reported as a change")
+	if len(change.Details) != 4 {
+		t.Errorf("details = %v, want an access change and three pool changes", change.Details)
 	}
-	if f.cluster.PrivateClusterConfig.EnablePrivateEndpoint { //nolint:staticcheck // see cluster.go
-		t.Error("expected the endpoint to have been made public")
+}
+
+func TestClusterProvisioner_Reconcile_SurfacesAFailedOperation(t *testing.T) {
+	f := newFakeGCP()
+	spec := testSpec()
+	f.activeCluster(spec)
+	f.operationError = status.New(codes.ResourceExhausted, "quota exceeded")
+
+	_, err := testClusterProvisioner(f).Reconcile(t.Context(), spec)
+	if err == nil || !strings.Contains(err.Error(), "quota exceeded") {
+		t.Fatalf("err = %v, want the operation's own error", err)
+	}
+}
+
+// A cluster in a location GKE could not list is not known to be gone; reading
+// it as such would tear down its network and repository.
+func TestClusterProvisioner_Describe_UnreachableLocationIsNotAbsent(t *testing.T) {
+	for zone, wantErr := range map[string]bool{"us-central1-b": true, "us-central1": true, "europe-west1-b": false} {
+		t.Run(zone, func(t *testing.T) {
+			f := newFakeGCP()
+			f.missingZones = []string{zone}
+			_, err := testClusterProvisioner(f).Describe(t.Context(), testSpec())
+			if (err != nil) != wantErr {
+				t.Errorf("err = %v, want error: %v", err, wantErr)
+			}
+		})
 	}
 }
 
@@ -208,7 +351,7 @@ func TestClusterProvisioner_Reconcile_NodePoolBoundsDrift(t *testing.T) {
 	drifted := spec.NodePools[0]
 	drifted.MaxSize = 2
 	f.withNodePool(drifted)
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	change, err := p.Reconcile(context.Background(), spec)
 	if err != nil {
@@ -233,7 +376,7 @@ func TestClusterProvisioner_Reconcile_DesiredSizeDriftIsNotAChange(t *testing.T)
 	scaled := spec.NodePools[0]
 	scaled.DesiredSize = 1
 	f.withNodePool(scaled)
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	change, err := p.Reconcile(context.Background(), spec)
 	if err != nil {
@@ -257,7 +400,7 @@ func TestClusterProvisioner_Reconcile_ZonalClusterWithNoZoneInSpec(t *testing.T)
 	f.activeCluster(spec)
 	f.clusterLocation = "us-central1-b"
 	f.withNodePool(spec.NodePools[0])
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	if _, err := p.Reconcile(context.Background(), spec); err != nil {
 		t.Fatalf("Reconcile: %v", err)
@@ -279,7 +422,7 @@ func TestClusterProvisioner_Delete_FindsARegionalClusterDespiteAWrongZone(t *tes
 	f.activeCluster(spec)
 	f.clusterLocation = spec.Region
 	spec.Zone = "us-central1-a"
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	if err := p.Delete(context.Background(), spec); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -301,7 +444,7 @@ func TestClusterProvisioner_Create_PinsNodePoolToARealZone(t *testing.T) {
 			f.subnetworks[region+"/default"] = f.subnetworks["us-central1/default"]
 			spec := testSpec()
 			spec.Region = region
-			p := NewClusterProvisioner(f.clients())
+			p := testClusterProvisioner(f)
 
 			if err := p.Create(context.Background(), spec); err != nil {
 				t.Fatalf("Create: %v", err)
@@ -320,7 +463,7 @@ func TestClusterProvisioner_Create_FailsWhenRegionHasNoZones(t *testing.T) {
 	spec := testSpec()
 	spec.Region = "nowhere1"
 
-	err := NewClusterProvisioner(f.clients()).Create(context.Background(), spec)
+	err := testClusterProvisioner(f).Create(context.Background(), spec)
 	if err == nil {
 		t.Fatal("expected an error for a region with no zones")
 	}
@@ -337,7 +480,7 @@ func TestClusterProvisioner_Reconcile_NewNodePool(t *testing.T) {
 	})
 	f.activeCluster(spec)
 	f.withNodePool(testSpec().NodePools[0])
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	change, err := p.Reconcile(context.Background(), spec)
 	if err != nil {
@@ -353,7 +496,7 @@ func TestClusterProvisioner_Reconcile_NewNodePool(t *testing.T) {
 
 func TestClusterProvisioner_Reconcile_AbsentClusterErrors(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	if _, err := p.Reconcile(context.Background(), testSpec()); err == nil {
 		t.Fatal("expected an error reconciling an absent cluster")
@@ -365,7 +508,7 @@ func TestClusterProvisioner_Delete(t *testing.T) {
 	spec := testSpec()
 	f.activeCluster(spec)
 	f.withNodePool(spec.NodePools[0])
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	if err := p.Delete(context.Background(), spec); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -393,7 +536,7 @@ func TestClusterProvisioner_Delete_FindsAZonalClusterWithNoZoneInSpec(t *testing
 	spec.Zone = "" // the caller does not know the cluster is zonal
 	f.activeCluster(spec)
 	f.clusterLocation = "us-central1-a" // ...but this is where it actually lives
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 
 	if err := p.Delete(context.Background(), spec); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -415,7 +558,7 @@ func TestClusterProvisioner_Delete_ConvergesOnAClusterAlreadyDeleting(t *testing
 	f.cluster.Status = containerpb.Cluster_STOPPING
 	f.calls = nil
 
-	if err := NewClusterProvisioner(f.clients()).Delete(context.Background(), spec); err != nil {
+	if err := testClusterProvisioner(f).Delete(context.Background(), spec); err != nil {
 		t.Fatalf("Delete on a deleting cluster: %v", err)
 	}
 	if slices.Contains(f.calls, "DeleteCluster") {
@@ -425,7 +568,7 @@ func TestClusterProvisioner_Delete_ConvergesOnAClusterAlreadyDeleting(t *testing
 
 func TestClusterProvisioner_Create_Autopilot_SetsAutopilotEnabled(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 	spec := testSpec()
 	spec.Autopilot = true
 	spec.NodePools = nil
@@ -447,7 +590,7 @@ func TestClusterProvisioner_Create_Autopilot_SetsAutopilotEnabled(t *testing.T) 
 
 func TestClusterProvisioner_Create_Autopilot_SkipsNodePoolCreation(t *testing.T) {
 	f := newFakeGCP()
-	p := NewClusterProvisioner(f.clients())
+	p := testClusterProvisioner(f)
 	spec := testSpec()
 	spec.Autopilot = true
 	spec.NodePools = nil
@@ -472,7 +615,7 @@ func TestClusterProvisioner_Reconcile_Autopilot_SkipsEnsureNodePools(t *testing.
 	f.activeCluster(spec)
 	f.calls = nil
 
-	state, err := NewClusterProvisioner(f.clients()).Reconcile(context.Background(), spec)
+	state, err := testClusterProvisioner(f).Reconcile(context.Background(), spec)
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -501,7 +644,7 @@ func TestClusterProvisioner_Describe_DetectsAutopilotFromLiveCluster(t *testing.
 	describeSpec := spec
 	describeSpec.Autopilot = false
 
-	state, err := NewClusterProvisioner(f.clients()).Describe(context.Background(), describeSpec)
+	state, err := testClusterProvisioner(f).Describe(context.Background(), describeSpec)
 	if err != nil {
 		t.Fatalf("Describe: %v", err)
 	}
@@ -522,7 +665,7 @@ func TestClusterProvisioner_Delete_DoesNotRequireAutopilotFlag(t *testing.T) {
 	deleteSpec := spec
 	deleteSpec.Autopilot = false
 
-	if err := NewClusterProvisioner(f.clients()).Delete(context.Background(), deleteSpec); err != nil {
+	if err := testClusterProvisioner(f).Delete(context.Background(), deleteSpec); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if slices.Contains(f.calls, "ListNodePools") {
@@ -543,5 +686,40 @@ func TestNormaliseStatus(t *testing.T) {
 		if got := normaliseStatus(in); got != want {
 			t.Errorf("normaliseStatus(%v) = %v, want %v", in, got, want)
 		}
+	}
+}
+
+// Cluster names are unique only within a location, so a same-named cluster
+// found elsewhere in the project must be proven to be this one.
+func TestLocate_SameNameElsewhere(t *testing.T) {
+	for name, tc := range map[string]struct {
+		location string
+		owned    bool
+		wantErr  bool
+		deleted  bool
+	}{
+		"ours in a zone":              {"us-central1-a", true, false, true},
+		"unrelated in another region": {"europe-west1", false, false, false},
+		"unlabelled in our region":    {"us-central1-a", false, true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeGCP()
+			spec := testSpec()
+			spec.Region = "us-central1"
+			f.activeCluster(spec)
+			f.clusterLocation = tc.location
+			f.cluster.ResourceLabels = nil
+			if tc.owned {
+				f.cluster.ResourceLabels = labels(spec)
+			}
+
+			err := NewClusterProvisioner(f.clients()).Delete(t.Context(), spec)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want error %v", err, tc.wantErr)
+			}
+			if got := f.called("DeleteCluster"); got != tc.deleted {
+				t.Errorf("DeleteCluster called = %v, want %v", got, tc.deleted)
+			}
+		})
 	}
 }

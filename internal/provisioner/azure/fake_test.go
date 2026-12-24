@@ -28,6 +28,8 @@ type fakeAzure struct {
 	resourceGroups map[string]string                              // name -> location
 	vnets          map[string]*armnetwork.VirtualNetwork          // "rg/vnet" -> vnet
 	subnets        map[string]*armnetwork.Subnet                  // "rg/vnet/subnet" -> subnet
+	grants         map[string]string                              // "scope/name" -> principal
+	grantErr       error
 }
 
 func newFakeAzure() *fakeAzure {
@@ -40,18 +42,19 @@ func newFakeAzure() *fakeAzure {
 		resourceGroups: map[string]string{},
 		vnets:          map[string]*armnetwork.VirtualNetwork{},
 		subnets:        map[string]*armnetwork.Subnet{},
+		grants:         map[string]string{},
 	}
 }
 
 func (f *fakeAzure) record(name string) { f.calls = append(f.calls, name) }
 
 var mutatingCalls = []string{
-	"CreateOrUpdateCluster", "DeleteCluster", "CreateOrUpdateAgentPool",
+	"CreateOrUpdateCluster", "UpdateCluster", "DeleteCluster", "CreateOrUpdateAgentPool",
 	"CreateOrUpdateIdentity", "DeleteIdentity",
 	"CreateOrUpdateFederatedCredential", "DeleteFederatedCredential",
 	"CreateOrUpdateSecurityRule",
 	"EnsureResourceGroup", "CreateOrUpdateVirtualNetwork", "CreateOrUpdateSubnet",
-	"DeleteResourceGroup",
+	"DeleteResourceGroup", "CreateRoleAssignment",
 }
 
 func (f *fakeAzure) assertNoMutations(t *testing.T) {
@@ -67,9 +70,26 @@ func (f *fakeAzure) assertNoMutations(t *testing.T) {
 
 func (f *fakeAzure) clients() *Clients {
 	return &Clients{
-		subscription: testSubscription, cluster: f, network: f, resourceGroups: f,
+		subscription: testSubscription, cluster: f, network: f, resourceGroups: f, authorization: f,
 		logger: slog.Default(),
 	}
+}
+
+func (f *fakeAzure) GetRoleAssignment(_ context.Context, scope, name string) error {
+	f.record("GetRoleAssignment")
+	if _, ok := f.grants[scope+"/"+name]; !ok {
+		return notFound()
+	}
+	return nil
+}
+
+func (f *fakeAzure) CreateRoleAssignment(_ context.Context, scope, name, principalID, _ string) error {
+	f.record("CreateRoleAssignment")
+	if f.grantErr != nil {
+		return f.grantErr
+	}
+	f.grants[scope+"/"+name] = principalID
+	return nil
 }
 
 func notFound() error { return &azcore.ResponseError{StatusCode: 404} }
@@ -136,6 +156,12 @@ func (f *fakeAzure) CreateOrUpdate(_ context.Context, _, name string, cluster ar
 			},
 		}
 	}
+	return nil
+}
+
+func (f *fakeAzure) Update(_ context.Context, _, _ string, cluster armcontainerservice.ManagedCluster) error {
+	f.record("UpdateCluster")
+	f.cluster = &cluster
 	return nil
 }
 

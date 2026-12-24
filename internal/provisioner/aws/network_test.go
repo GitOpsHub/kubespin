@@ -1,9 +1,12 @@
 package aws
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 )
 
 // An existing spec's subnets pass through unchanged — the operator owns
@@ -302,4 +305,47 @@ func TestEnsureNetwork_NeverPicksALocalZone(t *testing.T) {
 			t.Errorf("subnet %s placed in %s, want us-east-1a or us-east-1b", id, az)
 		}
 	}
+}
+
+// EKS Auto Mode finds load balancer subnets only by role tag.
+func TestEnsureNetwork_TagsSubnetsForLoadBalancers(t *testing.T) {
+	f := newFakeAWS()
+	spec := testSpec()
+	spec.Subnets = nil
+	p := NewNetworkProvisioner(f.clients())
+
+	assertTagged := func(when string) {
+		t.Helper()
+		for id, subnet := range f.subnets {
+			for _, want := range loadBalancerTags() {
+				if !slices.ContainsFunc(subnet.Tags, func(got ec2types.Tag) bool {
+					return aws.ToString(got.Key) == aws.ToString(want.Key) && aws.ToString(got.Value) == "1"
+				}) {
+					t.Errorf("%s: subnet %s lacks %s", when, id, aws.ToString(want.Key))
+				}
+			}
+		}
+	}
+
+	if _, err := p.EnsureNetwork(t.Context(), spec); err != nil {
+		t.Fatalf("EnsureNetwork: %v", err)
+	}
+	assertTagged("created")
+
+	// Subnets from an older kubespin are repaired, once.
+	for _, subnet := range f.subnets {
+		subnet.Tags = slices.DeleteFunc(subnet.Tags, func(tag ec2types.Tag) bool {
+			return strings.HasPrefix(aws.ToString(tag.Key), "kubernetes.io/role/")
+		})
+	}
+	if _, err := p.EnsureNetwork(t.Context(), spec); err != nil {
+		t.Fatalf("EnsureNetwork on untagged subnets: %v", err)
+	}
+	assertTagged("adopted")
+
+	f.calls = nil
+	if _, err := p.EnsureNetwork(t.Context(), spec); err != nil {
+		t.Fatalf("third EnsureNetwork: %v", err)
+	}
+	f.assertNoMutations(t)
 }

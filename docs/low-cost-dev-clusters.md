@@ -26,7 +26,7 @@ kyverno, and the rest) without failing to schedule:
 |---|---|---|---|
 | AWS | `auto` (cheapest spot types, see below) | 1/2/1 | 20 GB |
 | GCP | `e2-medium` | 1/2/1 | 30 GB |
-| Azure | `Standard_B2s` | 1/2/1 | 30 GB |
+| Azure | `Standard_D4s_v7` | 1/2/1 | 30 GB |
 
 On AWS the instance type is `auto`, not a fixed type. When kubespin creates
 the node group, it looks up the current spot price of every current-generation
@@ -63,8 +63,9 @@ fine for learning, wrong for anything that needs to stay up.
 - **Azure (AKS)**: a no-op for capacity type. AKS requires its default/first
   agent pool to run in System mode, and System-mode pools cannot use Spot
   priority (they may need to host system pods at any time, which a pool
-  subject to eviction can't guarantee). The smaller `Standard_B2s` default
-  above is where Azure's savings come from instead.
+  subject to eviction can't guarantee). AKS system pools also reject B-series
+  sizes and ask for at least 4 vCPUs, so Azure's savings come only from the
+  smaller node count and disk.
 
 ## `--spot` on GCP: also goes zonal and skips Cloud NAT
 

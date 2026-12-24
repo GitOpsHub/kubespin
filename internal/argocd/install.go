@@ -55,10 +55,16 @@ var DefaultAddon = core.AddonRef{
 // reachable external address without a kubectl port-forward. Shared between
 // DefaultAddon and every tier's tracked argocd catalog entry so they don't
 // drift.
+//
+// The annotation is for EKS Auto Mode, whose load balancer controller follows
+// it rather than defaulting to internet-facing; other clouds ignore it.
 var ServerLoadBalancerValues = map[string]any{
 	"server": map[string]any{
 		"service": map[string]any{
 			"type": "LoadBalancer",
+			"annotations": map[string]any{
+				"service.beta.kubernetes.io/aws-load-balancer-scheme": "internet-facing",
+			},
 		},
 	},
 }
@@ -181,10 +187,12 @@ func (h *HelmInstaller) Install(ctx context.Context, restConfig *rest.Config, ad
 		}
 		h.logger.Info("Upgrading Argo CD",
 			"chart", addon.Chart, "version", addon.Version, "timeout", h.waitTimeout())
+		started := time.Now()
 		if _, err := up.RunWithContext(ctx, ReleaseName, chrt, addon.Values); err != nil {
 			return fmt.Errorf("upgrading %s: %w", ReleaseName, err)
 		}
-		h.logger.Info("Upgraded Argo CD", "chart", addon.Chart, "version", addon.Version)
+		h.logger.Info("Upgraded Argo CD",
+			"chart", addon.Chart, "version", addon.Version, "took", time.Since(started))
 		return nil
 	}
 
@@ -223,10 +231,12 @@ func (h *HelmInstaller) Install(ctx context.Context, restConfig *rest.Config, ad
 	// than looking hung.
 	h.logger.Info("Installing Argo CD",
 		"chart", addon.Chart, "version", addon.Version, "timeout", h.waitTimeout(), "note", "waits for readiness; takes a few minutes")
+	started := time.Now()
 	if _, err := inst.RunWithContext(ctx, chrt, addon.Values); err != nil {
 		return fmt.Errorf("installing %s: %w", ReleaseName, err)
 	}
-	h.logger.Info("Installed Argo CD", "chart", addon.Chart, "version", addon.Version)
+	h.logger.Info("Installed Argo CD",
+		"chart", addon.Chart, "version", addon.Version, "took", time.Since(started))
 	return nil
 }
 

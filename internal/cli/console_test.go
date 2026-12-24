@@ -281,3 +281,21 @@ func TestConsoleHandler_SentenceListsAreBulleted(t *testing.T) {
 		t.Errorf("word list was not kept inline: %q", lines[3])
 	}
 }
+
+// What to do about a failure gets its own line, so a long error cannot bury it.
+func TestConsoleHandler_NextOnItsOwnLine(t *testing.T) {
+	var buf bytes.Buffer
+	consoleLogger(&buf, slog.LevelInfo).Error("Step Failed 3/4",
+		"cluster", "eks-spot", "next", "rerun the same kubespin apply to resume", "error", errors.New("boom"))
+
+	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines, want 2: %q", len(lines), buf.String())
+	}
+	if !strings.HasSuffix(lines[0], "error=boom") || strings.Contains(lines[0], "next=") {
+		t.Errorf("record line = %q, want it to end with the error and not carry next", lines[0])
+	}
+	if want := consoleListIndent + "→ next: rerun the same kubespin apply to resume"; lines[1] != want {
+		t.Errorf("next line = %q, want %q", lines[1], want)
+	}
+}

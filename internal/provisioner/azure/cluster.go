@@ -3,6 +3,7 @@ package azure
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -89,7 +90,7 @@ func (p *ClusterProvisioner) createCluster(ctx context.Context, spec core.Cluste
 			AgentPoolProfiles: agentPools,
 			APIServerAccessProfile: &armcontainerservice.ManagedClusterAPIServerAccessProfile{
 				EnablePrivateCluster: ptr(spec.Access == core.AccessPrivate),
-				AuthorizedIPRanges:   ptrSlice(spec.AuthorizedCIDRs),
+				AuthorizedIPRanges:   ptrSlice(canonicalCIDRs(spec.AuthorizedCIDRs)),
 			},
 			OidcIssuerProfile: &armcontainerservice.ManagedClusterOIDCIssuerProfile{
 				Enabled: ptr(true),
@@ -134,6 +135,8 @@ func agentPoolProfile(pool core.NodePool, subnetID string) *armcontainerservice.
 		EnableAutoScaling: ptr(true),
 		NodeLabels:        ptrMap(pool.Labels),
 		Mode:              ptr(armcontainerservice.AgentPoolModeSystem),
+		// The API documents no default, and AKS has dropped availability sets.
+		Type: ptr(armcontainerservice.AgentPoolTypeVirtualMachineScaleSets),
 	}
 	if subnetID != "" {
 		profile.VnetSubnetID = ptr(subnetID)
@@ -254,11 +257,10 @@ func nodePoolsFrom(listed []*armcontainerservice.AgentPool) []core.NodePool {
 	return pools
 }
 
-// agentPoolSubnet returns the VNet subnet the named live pool runs in, or
-// any live pool's when name is empty.
-func agentPoolSubnet(listed []*armcontainerservice.AgentPool, name string) string {
+// agentPoolSubnet returns the VNet subnet the cluster's live pools run in.
+func agentPoolSubnet(listed []*armcontainerservice.AgentPool) string {
 	for _, ap := range listed {
-		if ap.Properties == nil || (name != "" && deref(ap.Name) != name) {
+		if ap.Properties == nil {
 			continue
 		}
 		if subnet := deref(ap.Properties.VnetSubnetID); subnet != "" {
@@ -293,13 +295,26 @@ func (p *ClusterProvisioner) Reconcile(ctx context.Context, spec core.ClusterSpe
 	if err := p.ensureNodePools(ctx, spec, &change); err != nil {
 		return change, err
 	}
+	if err := p.ensureNetworkAccess(ctx, spec, &change); err != nil {
+		return change, err
+	}
 	return change, nil
 }
 
+// reconcileAccess converges the API server allowlist. A spec that lists no
+// CIDRs leaves the live allowlist alone, so an apply never widens exposure.
+//
+// The access mode itself is refused rather than sent: AKS only toggles it on
+// clusters with API Server VNet Integration, which kubespin does not create.
 func (p *ClusterProvisioner) reconcileAccess(
 	ctx context.Context, spec core.ClusterSpec, state provisioner.ClusterState,
 ) (provisioner.Change, error) {
-	if state.Access == spec.Access {
+	if state.Access != spec.Access {
+		return provisioner.Change{}, fmt.Errorf(
+			"cluster %s: access is %s, spec wants %s: AKS cannot switch an existing cluster between "+
+				"private and public; create a new cluster instead", spec.ID, state.Access, spec.Access)
+	}
+	if spec.Access != core.AccessPublic || len(spec.AuthorizedCIDRs) == 0 {
 		return provisioner.Change{}, nil
 	}
 
@@ -308,20 +323,49 @@ func (p *ClusterProvisioner) reconcileAccess(
 	if err != nil {
 		return provisioner.Change{}, fmt.Errorf("reading %s before updating access: %w", spec.ID, err)
 	}
-	cluster.Properties.APIServerAccessProfile = &armcontainerservice.ManagedClusterAPIServerAccessProfile{
-		EnablePrivateCluster: ptr(spec.Access == core.AccessPrivate),
-		AuthorizedIPRanges:   ptrSlice(spec.AuthorizedCIDRs),
+	if cluster.Properties == nil {
+		return provisioner.Change{}, fmt.Errorf("reading %s before updating access: response has no properties", spec.ID)
 	}
 
-	if err := p.c.cluster.CreateOrUpdate(ctx, n.resourceGroup(), n.cluster(), *cluster); err != nil {
-		return provisioner.Change{}, fmt.Errorf("updating access mode for %s: %w", spec.ID, err)
+	// Edited in place, so the profile's other live fields survive the PUT.
+	profile := cluster.Properties.APIServerAccessProfile
+	if profile == nil {
+		profile = &armcontainerservice.ManagedClusterAPIServerAccessProfile{}
+		cluster.Properties.APIServerAccessProfile = profile
 	}
-	p.c.logger.Info("Updated Access Mode", "from", state.Access, "to", spec.Access)
+	current := make([]string, 0, len(profile.AuthorizedIPRanges))
+	for _, cidr := range profile.AuthorizedIPRanges {
+		current = append(current, deref(cidr))
+	}
+	want := canonicalCIDRs(spec.AuthorizedCIDRs)
+	if slices.Equal(canonicalCIDRs(current), want) {
+		return provisioner.Change{}, nil
+	}
+	profile.AuthorizedIPRanges = ptrSlice(want)
 
-	return provisioner.Change{
-		Changed: true,
-		Details: []string{fmt.Sprintf("access %s -> %s", state.Access, spec.Access)},
-	}, nil
+	if err := p.c.cluster.Update(ctx, n.resourceGroup(), n.cluster(), *cluster); err != nil {
+		return provisioner.Change{}, fmt.Errorf("updating authorized CIDRs for %s: %w", spec.ID, err)
+	}
+	detail := "authorized CIDRs -> " + strings.Join(want, ", ")
+	p.c.logger.Info("Updated API Server Access", "changes", []string{detail})
+
+	return provisioner.Change{Changed: true, Details: []string{detail}}, nil
+}
+
+// canonicalCIDRs masks, sorts and dedupes CIDRs, so two spellings of the same
+// allowlist compare equal. A bare IP, which AKS may hold, is a single-host range.
+func canonicalCIDRs(cidrs []string) []string {
+	out := make([]string, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		if prefix, err := netip.ParsePrefix(cidr); err == nil {
+			cidr = prefix.Masked().String()
+		} else if addr, err := netip.ParseAddr(cidr); err == nil {
+			cidr = netip.PrefixFrom(addr, addr.BitLen()).String()
+		}
+		out = append(out, cidr)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // ensureNodePools creates missing node pools and converges drifted
@@ -350,7 +394,7 @@ func (p *ClusterProvisioner) ensureNodePools(
 		// VNet: only the create path resolves them through EnsureNetwork. A
 		// new pool has to join the subnet the cluster's pools already run
 		// in, since AKS rejects a pool outside the cluster's VNet.
-		subnetID = agentPoolSubnet(listed, "")
+		subnetID = agentPoolSubnet(listed)
 	}
 	for _, want := range spec.NodePools {
 		current, found := findPool(existing, want.Name)
@@ -377,17 +421,15 @@ func (p *ClusterProvisioner) ensureNodePools(
 			continue
 		}
 
-		// Keep the autoscaler's live count, only moved into the new bounds,
-		// and the pool's own subnet, which AKS does not let an update change.
-		resized := want
-		resized.DesiredSize = min(max(current.DesiredSize, want.MinSize), want.MaxSize)
+		// Keep the autoscaler's live count, only moved into the new bounds.
+		desired := min(max(current.DesiredSize, want.MinSize), want.MaxSize)
 		if err := p.c.cluster.CreateOrUpdateAgentPool(
-			ctx, n.resourceGroup(), n.cluster(), want.Name, *agentPoolProfileAsPool(resized, agentPoolSubnet(listed, want.Name)),
+			ctx, n.resourceGroup(), n.cluster(), want.Name, resizedAgentPool(listed, want, desired),
 		); err != nil {
 			return fmt.Errorf("resizing node pool %s: %w", want.Name, err)
 		}
 		p.c.logger.Info("Resized Node Pool", "pool", want.Name,
-			"min", want.MinSize, "desired", resized.DesiredSize, "max", want.MaxSize)
+			"min", want.MinSize, "desired", desired, "max", want.MaxSize)
 		record(change, fmt.Sprintf("resize node pool %s to %d-%d",
 			want.Name, want.MinSize, want.MaxSize))
 	}
@@ -395,8 +437,34 @@ func (p *ClusterProvisioner) ensureNodePools(
 	return nil
 }
 
+// resizedAgentPool is the live pool with only its scaling and any labels the
+// spec lists changed, because the PUT replaces every other setting too.
+func resizedAgentPool(
+	listed []*armcontainerservice.AgentPool, want core.NodePool, desired int32,
+) armcontainerservice.AgentPool {
+	var props armcontainerservice.ManagedClusterAgentPoolProfileProperties
+	for _, ap := range listed {
+		if ap.Properties != nil && deref(ap.Name) == want.Name {
+			props = *ap.Properties
+		}
+	}
+	props.Count = ptr(desired)
+	props.MinCount = ptr(want.MinSize)
+	props.MaxCount = ptr(want.MaxSize)
+	props.EnableAutoScaling = ptr(true)
+	if len(want.Labels) > 0 {
+		props.NodeLabels = ptrMap(want.Labels)
+	}
+	return armcontainerservice.AgentPool{Name: ptr(want.Name), Properties: &props}
+}
+
+// agentPoolProfileAsPool builds a pool added to an existing cluster. One that
+// may scale to zero is a User pool: a System pool needs at least one node.
 func agentPoolProfileAsPool(pool core.NodePool, subnetID string) *armcontainerservice.AgentPool {
 	profile := agentPoolProfile(pool, subnetID)
+	if pool.MinSize == 0 {
+		profile.Mode = ptr(armcontainerservice.AgentPoolModeUser)
+	}
 	return &armcontainerservice.AgentPool{
 		Name: profile.Name,
 		Properties: &armcontainerservice.ManagedClusterAgentPoolProfileProperties{
@@ -407,6 +475,7 @@ func agentPoolProfileAsPool(pool core.NodePool, subnetID string) *armcontainerse
 			EnableAutoScaling: profile.EnableAutoScaling,
 			NodeLabels:        profile.NodeLabels,
 			Mode:              profile.Mode,
+			Type:              profile.Type,
 			VnetSubnetID:      profile.VnetSubnetID,
 			OSDiskSizeGB:      profile.OSDiskSizeGB,
 		},

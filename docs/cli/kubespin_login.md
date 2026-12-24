@@ -35,18 +35,18 @@ kubespin login [flags]
 ## Options
 
 ```text
-      --force          re-authenticate even if the session already looks valid
-  -h, --help           help for login
-      --only strings   comma-separated providers to log in to, e.g. aws,gcp (default: all)
+      --force[=true|false]   re-authenticate even if the session already looks valid
+  -h, --help[=true|false]    help for login
+      --only strings         comma-separated providers to log in to, e.g. aws,gcp (default: all)
 ```
 
 ## Options inherited from parent commands
 
 ```text
-      --config string       path to config file (default: $XDG_CONFIG_HOME/kubespin/config.yaml)
-      --dry-run             resolve and report intended changes without performing them
-      --log-format string   log output format: console (aligned columns for a human watching a run, colourised on a terminal), text (slog key=value), or json (default "console")
-      --log-level string    log verbosity: debug, info, warn, error (default "info")
+      --config string          path to config file (default: $XDG_CONFIG_HOME/kubespin/config.yaml)
+      --dry-run[=true|false]   resolve and report intended changes without performing them
+      --log-format string      log output format: console (aligned columns for a human watching a run, colourised on a terminal), text (slog key=value), or json (default "console")
+      --log-level string       log verbosity: debug, info, warn, error (default "info")
 ```
 
 ## See also

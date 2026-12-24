@@ -1,6 +1,7 @@
 package argocd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -138,5 +139,19 @@ func TestRESTMapping_StopsOnCancellation(t *testing.T) {
 	_, err := testApplier().restMapping(ctx, mapper, rootApplicationObject())
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+}
+
+// The wait polls every two seconds for up to 90; it is announced once.
+func TestRESTMapping_AnnouncesTheWaitOnce(t *testing.T) {
+	var buf bytes.Buffer
+	applier := testApplier()
+	applier.logger = slog.New(slog.NewTextHandler(&buf, nil))
+
+	if _, err := applier.restMapping(context.Background(), &stubMapper{missing: 3}, rootApplicationObject()); err != nil {
+		t.Fatalf("restMapping: %v", err)
+	}
+	if got := strings.Count(buf.String(), "Waiting For Resource Type"); got != 1 {
+		t.Errorf("announced the wait %d times, want 1: %s", got, buf.String())
 	}
 }

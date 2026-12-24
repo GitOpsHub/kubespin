@@ -60,7 +60,7 @@ type spotNodePoolDefault struct {
 var spotNodePoolDefaults = map[core.Provider]spotNodePoolDefault{
 	core.ProviderAWS:   {instanceType: core.InstanceTypeAuto, minSize: 1, maxSize: 2, desiredSize: 1, diskSizeGB: 20},
 	core.ProviderGCP:   {instanceType: "e2-medium", minSize: 1, maxSize: 2, desiredSize: 1, diskSizeGB: 30},
-	core.ProviderAzure: {instanceType: "Standard_B2s", minSize: 1, maxSize: 2, desiredSize: 1, diskSizeGB: 30},
+	core.ProviderAzure: {instanceType: "Standard_D4s_v7", minSize: 1, maxSize: 2, desiredSize: 1, diskSizeGB: 30},
 }
 
 // loadSpec builds a cluster spec from --spec, or from the individual flags.
@@ -201,6 +201,9 @@ func applySpecFlags(cmd *cobra.Command, spec *core.ClusterSpec) error {
 	if err != nil {
 		return fmt.Errorf("reading --spot: %w", err)
 	}
+	if spec.Autopilot && flags.Changed("spot") {
+		spec.AutopilotSpot = spot
+	}
 	// --spot alone is meant to be enough for a cheap GCP dev cluster: unless
 	// --zone/--gcp-public-nodes were passed explicitly, it also switches the
 	// cluster to zonal (free-tier eligible) and gives nodes public IPs
@@ -242,7 +245,7 @@ func applySpecFlags(cmd *cobra.Command, spec *core.ClusterSpec) error {
 // safer than guessing whether "left at default" or "explicitly asked for"
 // applies, since these flags all have non-zero registered defaults.
 var autopilotConflictingFlags = []string{
-	"instance-type", "min-size", "max-size", "desired-size", "disk-size", "spot",
+	"instance-type", "min-size", "max-size", "desired-size", "disk-size",
 }
 
 // rejectAutopilotNodePoolFlags errors when an operator combines --autopilot
@@ -257,6 +260,10 @@ func rejectAutopilotNodePoolFlags(cmd *cobra.Command, spec *core.ClusterSpec) er
 		if flags.Changed(name) {
 			conflicts = append(conflicts, "--"+name)
 		}
+	}
+	// EKS Auto Mode takes spot for the whole cluster; GKE Autopilot only per pod.
+	if spec.Provider != core.ProviderAWS && flags.Changed("spot") {
+		conflicts = append(conflicts, "--spot")
 	}
 	if len(conflicts) > 0 {
 		return fmt.Errorf("%w: --autopilot manages compute itself; remove %s",

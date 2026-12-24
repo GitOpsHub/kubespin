@@ -49,24 +49,22 @@ directly to the API server (via the Helm SDK) from whatever machine runs this
 command. For --access private, that means the operator's machine needs
 network reachability into the cluster's VPC/VNet (VPN, peering, or a bastion)
 — without it, apply will get stuck at the "install argocd" step with a DNS or
-connection-timeout error. --access public avoids that, but on GCP it is not
-enough by itself: GKE enables master-authorized-networks with an empty
-allowlist by default, so nothing (not even the operator) can reach the public
-endpoint until --authorized-cidrs includes the caller's IP. AWS and Azure
-public endpoints are open to 0.0.0.0/0 unless --authorized-cidrs is set.
+connection-timeout error. --access public avoids that, but a public endpoint is
+open to 0.0.0.0/0 on every cloud unless --authorized-cidrs is set. When it is,
+it must include this machine's IP.
 
 That step waits for Argo CD to actually be running, not just for its
 manifests to be accepted, so it takes a few minutes on a fresh cluster while
 images are pulled. An Argo CD that never becomes ready — pods that cannot be
 scheduled or cannot pull — fails the step there rather than looking like
-addons that silently never sync.`,
+addons that silently never sync. The last step then waits up to 10 minutes for
+the addons themselves, and names any that are still unhealthy.`,
 		Example: `  # AWS, private API server, default node pool, default size (small)
   kubespin apply --provider aws --region us-east-1 --cluster-id demo-aws \
     --access private \
     --github-org GitOpsHub
 
-  # GCP, public API server, larger node pool — authorized-cidrs is required on GCP
-  # for the operator's own machine to reach the endpoint and install Argo CD
+  # GCP, public API server restricted to one address, larger node pool
   kubespin apply --provider gcp --gcp-project kubernetes-dev-502710 --region us-central1 \
     --cluster-id demo-gcp --access public --authorized-cidrs 203.0.113.4/32 \
     --size small \
@@ -94,7 +92,7 @@ addons that silently never sync.`,
 	fs.String("size", "small", "cluster size: small, medium, or large — determines the default addon set. Argo CD ships at every size, plus cluster-autoscaler on aws (GKE and AKS autoscale their node pools natively); medium adds Velero+Falco, large raises Pod Security policies to restricted (audit mode) and adds an OTel collector")
 	fs.String("kubernetes-version", "", "Kubernetes minor version, e.g. 1.34")
 	fs.StringSlice("subnets", nil, "existing subnets to place the cluster in")
-	fs.StringSlice("authorized-cidrs", nil, "CIDR blocks allowed to reach the API server when --access public (GCP: required to reach the endpoint at all, since GKE enables master-authorized-networks with an empty allowlist by default; AWS/Azure: public endpoints are open to 0.0.0.0/0 unless this is set)")
+	fs.StringSlice("authorized-cidrs", nil, "CIDR blocks allowed to reach the API server when --access public (public endpoints are open to 0.0.0.0/0 on every cloud unless this is set)")
 	fs.String("vpc-cidr", "", "address space for the VPC kubespin creates when --subnets is omitted (AWS only, default 10.0.0.0/16)")
 	fs.String("vnet-cidr", "", "address space for the VNet kubespin creates when --subnets is omitted (Azure only, default 10.0.0.0/16)")
 	fs.String("subnet-cidr", "", "address prefix for the subnet kubespin creates when --subnets is omitted (Azure default 10.0.1.0/24, GCP default 10.0.0.0/20)")
@@ -109,10 +107,10 @@ addons that silently never sync.`,
 	fs.Int32("max-size", 5, "maximum size of the default node pool (--spot defaults this lower, see --spot)")
 	fs.Int32("desired-size", 2, "desired size of the default node pool (--spot defaults this lower, see --spot)")
 	fs.Int32("disk-size", 0, "boot disk size in GB for the default node pool's nodes (0 = cloud default; GKE regional clusters multiply this by the number of zones, so it is worth setting explicitly on quota-constrained projects; --spot picks a smaller default, see --spot)")
-	fs.Bool("spot", false, "one flag for the cheapest dev/learning cluster on any cloud: spot/preemptible instances (AWS/GCP; AKS's default pool must stay on-demand, so this part is a no-op on --provider azure), plus a smaller default --instance-type/--min-size/--max-size/--desired-size/--disk-size sized to still run the default (--size small) addon set (1/2/1 nodes; on AWS --instance-type becomes \"auto\": the cheapest 2 vCPU/4 GiB+ spot types by live spot price, e.g. t3.medium/t3a.medium/c6i.large, so EKS always launches the lowest-cost pool with capacity; e2-medium on GCP, Standard_B2s on Azure) — pass any of those flags explicitly to override just that piece. On GCP this also switches to a zonal cluster (eligible for GCP's free zonal-cluster tier) and gives nodes public IPs instead of provisioning Cloud NAT, unless --zone/--gcp-public-nodes override it.")
+	fs.Bool("spot", false, "one flag for the cheapest dev/learning cluster on any cloud: spot/preemptible instances (AWS/GCP; AKS's default pool must stay on-demand, so this part is a no-op on --provider azure), plus a smaller default --instance-type/--min-size/--max-size/--desired-size/--disk-size sized to still run the default (--size small) addon set (1/2/1 nodes; on AWS --instance-type becomes \"auto\": the cheapest 2 vCPU/4 GiB+ spot types by live spot price, e.g. t3.medium/t3a.medium/c6i.large, so EKS always launches the lowest-cost pool with capacity; e2-medium on GCP, Standard_D4s_v7 on Azure, whose system pools need 4 vCPUs) — pass any of those flags explicitly to override just that piece. On GCP this also switches to a zonal cluster (eligible for GCP's free zonal-cluster tier) and gives nodes public IPs instead of provisioning Cloud NAT, unless --zone/--gcp-public-nodes override it.")
 	fs.String("zone", "", "GCP zone (e.g. us-central1-a) requesting a zonal GKE cluster instead of the default regional one (GCP only). --spot already sets this; only needed to pick a specific zone, or to go zonal without spot.")
 	fs.Bool("gcp-public-nodes", false, "give GKE nodes public IPs instead of provisioning a Cloud Router + Cloud NAT for them (GCP only). --spot already enables this; only needed to use it without spot.")
-	fs.Bool("autopilot", false, "use each provider's fully-managed node mode instead of standard node pools: GKE Autopilot (GCP) or EKS Auto Mode (AWS). No Azure equivalent. --instance-type/--min-size/--max-size/--desired-size/--disk-size/--spot are rejected when set explicitly alongside this, since the provider manages compute itself.")
+	fs.Bool("autopilot", false, "use each provider's fully-managed node mode instead of standard node pools: GKE Autopilot (GCP) or EKS Auto Mode (AWS). No Azure equivalent. --instance-type/--min-size/--max-size/--desired-size/--disk-size are rejected when set explicitly alongside this, since the provider manages compute itself. On AWS, add --spot to prefer spot instances, falling back to on-demand; on GCP --spot is rejected too, since GKE Autopilot picks spot per pod.")
 
 	fs.Bool("update-kubeconfig", true, "update the local kubeconfig with a context for this cluster once apply succeeds, by shelling out to aws/gcloud/az (disable with --update-kubeconfig=false)")
 	fs.String("kubeconfig", "", "path to the kubeconfig file to update when --update-kubeconfig is set (defaults to the cloud CLI's own default, typically ~/.kube/config or $KUBECONFIG)")
@@ -158,11 +156,13 @@ func runApply(cmd *cobra.Command, _ []string) error {
 
 	resolver := catalog.NewBuiltinResolver()
 
-	installer := argocd.NewHelmInstaller(logger)
+	// Scoped like buildCloud's logger: internal/argocd never sees the cluster ID.
+	argoLogger := logger.With("cluster", string(spec.ID))
+	installer := argocd.NewHelmInstaller(argoLogger)
 	o := orchestrator.New(reg,
 		orchestrator.WithSteps(orchestrator.ProvisioningSteps(
 			cloud, repoProv, resolver, reg,
-			installer, argocd.NewDynamicApplier(logger), logger,
+			installer, argocd.NewDynamicApplier(argoLogger), argocd.ApplicationHealth{}, logger,
 		)),
 		orchestrator.WithReadyReconcile(orchestrator.ReadyReconcile(cloud, installer, repoProv, resolver, logger)),
 		orchestrator.WithLogger(logger),
@@ -210,7 +210,8 @@ func updateLocalKubeconfig(ctx context.Context, cmd *cobra.Command, logger *slog
 		AzureSubscription: azureSub,
 	})
 	if err != nil {
-		logger.Warn("Kubeconfig Update Failed", "cluster", spec.ID, "error", err)
+		logger.Warn("Kubeconfig Update Failed", "cluster", spec.ID,
+			"next", "the cluster itself is ready; rerun the same kubespin apply to retry", "error", err)
 		return ""
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "updated kubeconfig context for %s\n", spec.ID)
@@ -223,6 +224,9 @@ const (
 
 	argoCDAdminSecretName = "argocd-initial-admin-secret" // #nosec G101 -- Secret name, not a credential
 	argoCDAdminUsername   = "admin"
+
+	// argoCDAccessNext is the "next" attribute of a failed capture's warning.
+	argoCDAccessNext = "the cluster itself is ready; rerun the same kubespin apply to retry the capture"
 )
 
 // captureAndRecordArgoCDAccess captures the cluster's Argo CD LoadBalancer
@@ -248,21 +252,21 @@ func captureAndRecordArgoCDAccess(
 	restConfig, err := restConfigProv.RESTConfig(ctx, spec)
 	if err != nil {
 		logger.Warn("Skipped Argo CD Access Capture",
-			"cluster", spec.ID, "reason", "could not build cluster REST config", "error", err)
+			"cluster", spec.ID, "reason", "could not build cluster REST config", "next", argoCDAccessNext, "error", err)
 		return
 	}
 
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		logger.Warn("Skipped Argo CD Access Capture",
-			"cluster", spec.ID, "reason", "could not build Kubernetes client", "error", err)
+			"cluster", spec.ID, "reason", "could not build Kubernetes client", "next", argoCDAccessNext, "error", err)
 		return
 	}
 
-	endpoint, err := waitForArgoCDEndpoint(ctx, clientset)
+	endpoint, err := waitForArgoCDEndpoint(ctx, clientset, logger, spec.ID)
 	if err != nil {
 		logger.Warn("Skipped Argo CD Access Capture",
-			"cluster", spec.ID, "reason", "argocd-server LoadBalancer endpoint not ready", "error", err)
+			"cluster", spec.ID, "reason", "argocd-server LoadBalancer endpoint not ready", "next", argoCDAccessNext, "error", err)
 		return
 	}
 
@@ -270,7 +274,7 @@ func captureAndRecordArgoCDAccess(
 		Get(ctx, argoCDAdminSecretName, metav1.GetOptions{})
 	if err != nil {
 		logger.Warn("Skipped Argo CD Access Capture",
-			"cluster", spec.ID, "reason", "could not read admin secret", "error", err)
+			"cluster", spec.ID, "reason", "could not read admin secret", "next", argoCDAccessNext, "error", err)
 		return
 	}
 	password := string(secret.Data["password"])
@@ -298,8 +302,11 @@ func captureAndRecordArgoCDAccess(
 // ingress IP or hostname, bounded to argoCDAccessWaitTimeout — a fresh
 // LoadBalancer can take a few minutes to provision, so this does not treat
 // the first empty read as failure.
-func waitForArgoCDEndpoint(ctx context.Context, clientset kubernetes.Interface) (string, error) {
+func waitForArgoCDEndpoint(
+	ctx context.Context, clientset kubernetes.Interface, logger *slog.Logger, id core.ClusterID,
+) (string, error) {
 	deadline := time.Now().Add(argoCDAccessWaitTimeout)
+	announced := false
 	for {
 		svc, err := clientset.CoreV1().Services(argocd.Namespace).
 			Get(ctx, "argocd-server", metav1.GetOptions{})
@@ -311,6 +318,10 @@ func waitForArgoCDEndpoint(ctx context.Context, clientset kubernetes.Interface) 
 		}
 		if time.Now().After(deadline) {
 			return "", fmt.Errorf("argocd-server LoadBalancer endpoint not assigned within %s", argoCDAccessWaitTimeout)
+		}
+		if !announced {
+			logger.Info("Waiting For Argo CD Endpoint", "cluster", id, "timeout", argoCDAccessWaitTimeout)
+			announced = true
 		}
 
 		select {
@@ -502,6 +513,11 @@ its repository, then remove the cluster's registry record.
 Once the record is removed, the cluster ID is free: a later apply with the
 same ID provisions a brand-new cluster.
 
+Load balancers are removed first, through the cluster's API server, because
+deleting the cluster would orphan them. If a running cluster cannot be reached,
+delete stops there: restore access and rerun, or pass --skip-lb-drain and check
+the cloud console for leftovers.
+
 delete is resumable exactly like apply: a failed teardown resumes from
 decommissioning on retry rather than needing to be reasoned about by hand.
 
@@ -555,6 +571,7 @@ you mean it.`,
 	fs.String("zone", "", "unused by delete, kept for spec compatibility")
 	fs.Bool("gcp-public-nodes", false, "unused by delete, kept for spec compatibility")
 	fs.Bool("autopilot", false, "unused by delete, kept for spec compatibility")
+	fs.Bool("skip-lb-drain", false, "delete even though the cluster's load balancers cannot be removed first; any left behind keep billing until deleted by hand")
 	fs.Bool("yes", false, "skip the interactive confirmation prompt")
 
 	return cmd
@@ -605,9 +622,18 @@ func runDelete(cmd *cobra.Command, _ []string) error {
 	}
 	repoProv := repo.NewProvisioner(repoClients, repo.WithLogger(logger))
 
+	var teardownOpts []orchestrator.TeardownOption
+	skipDrain, err := cmd.Flags().GetBool("skip-lb-drain")
+	if err != nil {
+		return fmt.Errorf("reading --skip-lb-drain: %w", err)
+	}
+	if skipDrain {
+		teardownOpts = append(teardownOpts, orchestrator.SkipLoadBalancerDrain())
+	}
+
 	o := orchestrator.New(reg, orchestrator.WithLogger(logger))
 
-	rec, err := o.Delete(ctx, spec, orchestrator.Teardown(cloud, repoProv, logger))
+	rec, err := o.Delete(ctx, spec, orchestrator.Teardown(cloud, repoProv, logger, teardownOpts...))
 	if err != nil {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "cluster %s stopped at phase %s\n", spec.ID, rec.Phase)
 		return fmt.Errorf("deleting %s: %w", spec.ID, err)

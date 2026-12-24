@@ -232,6 +232,11 @@ type ClusterSpec struct {
 	// manages compute itself.
 	Autopilot bool `yaml:"autopilot,omitempty" json:"autopilot,omitempty"`
 
+	// AutopilotSpot makes an EKS Auto Mode cluster prefer spot instances,
+	// falling back to on-demand when AWS has no spot capacity. AWS-only: GKE
+	// Autopilot chooses spot per pod, through a node selector, not per cluster.
+	AutopilotSpot bool `yaml:"autopilotSpot,omitempty" json:"autopilotSpot,omitempty"`
+
 	// Overrides is this cluster's per-cluster patch onto the chosen ClusterSize's
 	// resolved addon Profile. It lives here, in the user-authored cluster.yaml, rather than
 	// in a separate file: the addons.yaml the catalog resolves to is derived
@@ -276,6 +281,9 @@ func (s ClusterSpec) Validate() error {
 	// with none, which it rejects.
 	if s.Autopilot && s.Provider == ProviderAzure {
 		errs = append(errs, fmt.Errorf("%w: autopilot is supported only for providers aws and gcp", ErrInvalidSpec))
+	}
+	if s.AutopilotSpot && (!s.Autopilot || s.Provider != ProviderAWS) {
+		errs = append(errs, fmt.Errorf("%w: autopilotSpot requires autopilot on provider aws", ErrInvalidSpec))
 	}
 	if s.Provider != ProviderGCP && s.Zone != "" {
 		errs = append(errs, fmt.Errorf("%w: zone is meaningful only for provider gcp", ErrInvalidSpec))
