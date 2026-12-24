@@ -44,6 +44,9 @@ import (
 // coloured, and a warning's or error's message takes its level's colour, so
 // a failure in a long run is findable by eye rather than by grep.
 //
+// A "next" attribute, what the operator should do about a failure, gets a line
+// of its own under the record, where a long error cannot bury it.
+//
 // Colour is applied only when the output is a terminal, because the common
 // way to watch a multi-cloud run is `make autopilot`, which pipes every
 // stream through sed — so the plain form is the one that has to read well,
@@ -75,6 +78,9 @@ const (
 
 // consoleErrorKey is the attribute moved to the end of the line and coloured.
 const consoleErrorKey = "error"
+
+// consoleNextKey is the attribute printed on its own line under the record.
+const consoleNextKey = "next"
 
 // ANSI colours, kept to the 8 basic ones so they survive whatever theme the
 // operator's terminal uses.
@@ -168,10 +174,15 @@ func (h *consoleHandler) Handle(_ context.Context, r slog.Record) error {
 	var (
 		errAttr *slog.Attr
 		lists   []slog.Attr
+		next    string
 	)
 	for _, a := range attrs {
 		if a.Key == consoleErrorKey && len(h.groups) == 0 {
 			errAttr = &a
+			continue
+		}
+		if a.Key == consoleNextKey && len(h.groups) == 0 {
+			next = formatValue(a.Value.Resolve())
 			continue
 		}
 		if _, ok := sentenceList(a.Value); ok {
@@ -195,10 +206,14 @@ func (h *consoleHandler) Handle(_ context.Context, r slog.Record) error {
 		}
 	}
 
+	if next != "" {
+		out += consoleListIndent + h.paint("→ next:", ansiBold) + " " + next + "\n"
+	}
+
 	return h.write(out)
 }
 
-// consoleListIndent lines a sentence list's bullets up under the message
+// consoleListIndent lines a sentence list's bullets and the next line up under the message
 // column: past the time (8), the level (5), and the space after each.
 const consoleListIndent = "               "
 

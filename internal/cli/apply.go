@@ -112,7 +112,7 @@ addons that silently never sync.`,
 	fs.Bool("spot", false, "one flag for the cheapest dev/learning cluster on any cloud: spot/preemptible instances (AWS/GCP; AKS's default pool must stay on-demand, so this part is a no-op on --provider azure), plus a smaller default --instance-type/--min-size/--max-size/--desired-size/--disk-size sized to still run the default (--size small) addon set (1/2/1 nodes; on AWS --instance-type becomes \"auto\": the cheapest 2 vCPU/4 GiB+ spot types by live spot price, e.g. t3.medium/t3a.medium/c6i.large, so EKS always launches the lowest-cost pool with capacity; e2-medium on GCP, Standard_B2s on Azure) — pass any of those flags explicitly to override just that piece. On GCP this also switches to a zonal cluster (eligible for GCP's free zonal-cluster tier) and gives nodes public IPs instead of provisioning Cloud NAT, unless --zone/--gcp-public-nodes override it.")
 	fs.String("zone", "", "GCP zone (e.g. us-central1-a) requesting a zonal GKE cluster instead of the default regional one (GCP only). --spot already sets this; only needed to pick a specific zone, or to go zonal without spot.")
 	fs.Bool("gcp-public-nodes", false, "give GKE nodes public IPs instead of provisioning a Cloud Router + Cloud NAT for them (GCP only). --spot already enables this; only needed to use it without spot.")
-	fs.Bool("autopilot", false, "use each provider's fully-managed node mode instead of standard node pools: GKE Autopilot (GCP) or EKS Auto Mode (AWS). No Azure equivalent. --instance-type/--min-size/--max-size/--desired-size/--disk-size/--spot are rejected when set explicitly alongside this, since the provider manages compute itself.")
+	fs.Bool("autopilot", false, "use each provider's fully-managed node mode instead of standard node pools: GKE Autopilot (GCP) or EKS Auto Mode (AWS). No Azure equivalent. --instance-type/--min-size/--max-size/--desired-size/--disk-size are rejected when set explicitly alongside this, since the provider manages compute itself. On AWS, add --spot to prefer spot instances, falling back to on-demand; on GCP --spot is rejected too, since GKE Autopilot picks spot per pod.")
 
 	fs.Bool("update-kubeconfig", true, "update the local kubeconfig with a context for this cluster once apply succeeds, by shelling out to aws/gcloud/az (disable with --update-kubeconfig=false)")
 	fs.String("kubeconfig", "", "path to the kubeconfig file to update when --update-kubeconfig is set (defaults to the cloud CLI's own default, typically ~/.kube/config or $KUBECONFIG)")
@@ -158,11 +158,13 @@ func runApply(cmd *cobra.Command, _ []string) error {
 
 	resolver := catalog.NewBuiltinResolver()
 
-	installer := argocd.NewHelmInstaller(logger)
+	// Scoped like buildCloud's logger: internal/argocd never sees the cluster ID.
+	argoLogger := logger.With("cluster", string(spec.ID))
+	installer := argocd.NewHelmInstaller(argoLogger)
 	o := orchestrator.New(reg,
 		orchestrator.WithSteps(orchestrator.ProvisioningSteps(
 			cloud, repoProv, resolver, reg,
-			installer, argocd.NewDynamicApplier(logger), logger,
+			installer, argocd.NewDynamicApplier(argoLogger), logger,
 		)),
 		orchestrator.WithReadyReconcile(orchestrator.ReadyReconcile(cloud, installer, repoProv, resolver, logger)),
 		orchestrator.WithLogger(logger),
@@ -210,7 +212,8 @@ func updateLocalKubeconfig(ctx context.Context, cmd *cobra.Command, logger *slog
 		AzureSubscription: azureSub,
 	})
 	if err != nil {
-		logger.Warn("Kubeconfig Update Failed", "cluster", spec.ID, "error", err)
+		logger.Warn("Kubeconfig Update Failed", "cluster", spec.ID,
+			"next", "the cluster itself is ready; rerun the same kubespin apply to retry", "error", err)
 		return ""
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "updated kubeconfig context for %s\n", spec.ID)
@@ -223,6 +226,9 @@ const (
 
 	argoCDAdminSecretName = "argocd-initial-admin-secret" // #nosec G101 -- Secret name, not a credential
 	argoCDAdminUsername   = "admin"
+
+	// argoCDAccessNext is the "next" attribute of a failed capture's warning.
+	argoCDAccessNext = "the cluster itself is ready; rerun the same kubespin apply to retry the capture"
 )
 
 // captureAndRecordArgoCDAccess captures the cluster's Argo CD LoadBalancer
@@ -248,21 +254,21 @@ func captureAndRecordArgoCDAccess(
 	restConfig, err := restConfigProv.RESTConfig(ctx, spec)
 	if err != nil {
 		logger.Warn("Skipped Argo CD Access Capture",
-			"cluster", spec.ID, "reason", "could not build cluster REST config", "error", err)
+			"cluster", spec.ID, "reason", "could not build cluster REST config", "next", argoCDAccessNext, "error", err)
 		return
 	}
 
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		logger.Warn("Skipped Argo CD Access Capture",
-			"cluster", spec.ID, "reason", "could not build Kubernetes client", "error", err)
+			"cluster", spec.ID, "reason", "could not build Kubernetes client", "next", argoCDAccessNext, "error", err)
 		return
 	}
 
-	endpoint, err := waitForArgoCDEndpoint(ctx, clientset)
+	endpoint, err := waitForArgoCDEndpoint(ctx, clientset, logger, spec.ID)
 	if err != nil {
 		logger.Warn("Skipped Argo CD Access Capture",
-			"cluster", spec.ID, "reason", "argocd-server LoadBalancer endpoint not ready", "error", err)
+			"cluster", spec.ID, "reason", "argocd-server LoadBalancer endpoint not ready", "next", argoCDAccessNext, "error", err)
 		return
 	}
 
@@ -270,7 +276,7 @@ func captureAndRecordArgoCDAccess(
 		Get(ctx, argoCDAdminSecretName, metav1.GetOptions{})
 	if err != nil {
 		logger.Warn("Skipped Argo CD Access Capture",
-			"cluster", spec.ID, "reason", "could not read admin secret", "error", err)
+			"cluster", spec.ID, "reason", "could not read admin secret", "next", argoCDAccessNext, "error", err)
 		return
 	}
 	password := string(secret.Data["password"])
@@ -298,8 +304,11 @@ func captureAndRecordArgoCDAccess(
 // ingress IP or hostname, bounded to argoCDAccessWaitTimeout — a fresh
 // LoadBalancer can take a few minutes to provision, so this does not treat
 // the first empty read as failure.
-func waitForArgoCDEndpoint(ctx context.Context, clientset kubernetes.Interface) (string, error) {
+func waitForArgoCDEndpoint(
+	ctx context.Context, clientset kubernetes.Interface, logger *slog.Logger, id core.ClusterID,
+) (string, error) {
 	deadline := time.Now().Add(argoCDAccessWaitTimeout)
+	announced := false
 	for {
 		svc, err := clientset.CoreV1().Services(argocd.Namespace).
 			Get(ctx, "argocd-server", metav1.GetOptions{})
@@ -311,6 +320,10 @@ func waitForArgoCDEndpoint(ctx context.Context, clientset kubernetes.Interface) 
 		}
 		if time.Now().After(deadline) {
 			return "", fmt.Errorf("argocd-server LoadBalancer endpoint not assigned within %s", argoCDAccessWaitTimeout)
+		}
+		if !announced {
+			logger.Info("Waiting For Argo CD Endpoint", "cluster", id, "timeout", argoCDAccessWaitTimeout)
+			announced = true
 		}
 
 		select {

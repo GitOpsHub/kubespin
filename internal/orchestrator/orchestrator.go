@@ -212,8 +212,12 @@ func (o *Orchestrator) Apply(ctx context.Context, spec core.ClusterSpec) (regist
 	}
 
 	if rec.Phase == core.PhaseReady && o.readyReconcile != nil {
+		started := o.now()
 		if err := o.readyReconcile(runCtx, spec, rec); err != nil {
-			return rec, leaseFailure(runCtx, fmt.Errorf("reconciling %s: %w", spec.ID, err))
+			err = leaseFailure(runCtx, fmt.Errorf("reconciling %s: %w", spec.ID, err))
+			o.logger.Error("Reconcile Failed", "cluster", spec.ID, "took", o.now().Sub(started),
+				"next", nextAction(err, "apply", ""), "error", err)
+			return rec, err
 		}
 	}
 	return rec, nil
@@ -310,7 +314,8 @@ func (o *Orchestrator) run(ctx context.Context, spec core.ClusterSpec, rec regis
 	}
 
 	o.logger.Info("Provisioning Cluster",
-		"cluster", spec.ID, "provider", rec.Provider, "resumingFrom", rec.Phase)
+		"cluster", spec.ID, "provider", rec.Provider, "region", spec.Region,
+		"access", spec.Access, "size", spec.Size, "resumingFrom", rec.Phase)
 	started := o.now()
 
 	// Bounded by the length of the state machine: a step that failed to advance
@@ -358,10 +363,12 @@ func (o *Orchestrator) advance(
 
 	if err := step.Run(ctx, spec, rec); err != nil {
 		// The phase is deliberately not advanced: the next run resumes here and
-		// re-executes this step.
+		// re-executes this step. Logged through leaseFailure because a lost
+		// lease otherwise reads as an unexplained "context canceled".
+		cause := leaseFailure(ctx, err)
 		o.logger.Error("Step Failed"+progress,
 			"cluster", spec.ID, "step", step.Name(), "resumeFrom", rec.Phase,
-			"took", o.now().Sub(started), "error", err)
+			"took", o.now().Sub(started), "next", nextAction(cause, "apply", rec.Phase), "error", cause)
 		return rec, fmt.Errorf("%s: %w", step.Name(), err)
 	}
 
@@ -373,6 +380,23 @@ func (o *Orchestrator) advance(
 	o.logger.Info("Completed Step"+progress,
 		"cluster", spec.ID, "step", step.Name(), "phase", next, "took", o.now().Sub(started))
 	return updated, nil
+}
+
+// nextAction says what the operator should do about a failed run, for the
+// "next" attribute of its log record. command is the kubespin command to
+// rerun, and phase the one the run stopped at, or "" outside a phase step.
+func nextAction(err error, command string, phase core.Phase) string {
+	switch {
+	case errors.Is(err, ErrLeaseLost):
+		return "another run may now own this cluster; check for one before rerunning kubespin " + command
+	case errors.Is(err, context.Canceled):
+		return "interrupted; rerun the same kubespin " + command + " to resume"
+	case phase == core.PhaseRepoPushed:
+		return "check that this machine can reach the cluster's API server and that pods in the " +
+			"argocd namespace can schedule and pull images, then rerun the same kubespin " + command + " to resume"
+	default:
+		return "fix the cause, then rerun the same kubespin " + command + " to resume"
+	}
 }
 
 // SectionLogKey marks the log record that starts a step. A human-facing log

@@ -36,19 +36,19 @@ kubespin info [flags]
 ## Options
 
 ```text
-      --cluster-id string   cluster identifier to inspect
-  -h, --help                help for info
-  -o, --output string       output format: text, json, or yaml (default "text")
-      --show-password       print the captured Argo CD admin password in plain text
+      --cluster-id string            cluster identifier to inspect
+  -h, --help[=true|false]            help for info
+  -o, --output string                output format: text, json, or yaml (default "text")
+      --show-password[=true|false]   print the captured Argo CD admin password in plain text
 ```
 
 ## Options inherited from parent commands
 
 ```text
-      --config string       path to config file (default: $XDG_CONFIG_HOME/kubespin/config.yaml)
-      --dry-run             resolve and report intended changes without performing them
-      --log-format string   log output format: console (aligned columns for a human watching a run, colourised on a terminal), text (slog key=value), or json (default "console")
-      --log-level string    log verbosity: debug, info, warn, error (default "info")
+      --config string          path to config file (default: $XDG_CONFIG_HOME/kubespin/config.yaml)
+      --dry-run[=true|false]   resolve and report intended changes without performing them
+      --log-format string      log output format: console (aligned columns for a human watching a run, colourised on a terminal), text (slog key=value), or json (default "console")
+      --log-level string       log verbosity: debug, info, warn, error (default "info")
 ```
 
 ## See also

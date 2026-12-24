@@ -109,10 +109,13 @@ func installArgoCDStep(
 		if !ok {
 			return fmt.Errorf("resolved profile for %s carries no argocd addon", spec.ID)
 		}
-		if err := installer.Install(ctx, restConfig, addon); err != nil {
+		// The installer logs its own outcome (installed, upgraded or already up
+		// to date), which this step cannot tell apart.
+		if err := withHeartbeat(ctx, logger, spec.ID, "Argo CD to become ready", func() error {
+			return installer.Install(ctx, restConfig, addon)
+		}); err != nil {
 			return fmt.Errorf("installing argocd for %s: %w", spec.ID, err)
 		}
-		logger.Info("Installed Argo CD", "cluster", spec.ID)
 
 		repoURL, err := repoProv.RepoURL(ctx, spec)
 		if err != nil {
@@ -143,12 +146,9 @@ func installArgoCDStep(
 		}
 		logger.Info("Applied Root Application", "cluster", spec.ID)
 
-		committed, err := repo.ReconcileAppOfApps(ctx, repoProv, spec, profile)
-		if err != nil {
+		// The repository provisioner logs the commit, when there is one.
+		if _, err := repo.ReconcileAppOfApps(ctx, repoProv, spec, profile); err != nil {
 			return fmt.Errorf("committing app-of-apps for %s: %w", spec.ID, err)
-		}
-		if committed {
-			logger.Info("Committed Addon Applications", "cluster", spec.ID)
 		}
 		return nil
 	}
@@ -165,11 +165,12 @@ func seedRepoStep(
 			return fmt.Errorf("resolving profile for %s: %w", spec.ID, err)
 		}
 
+		logger.Info("Resolved Addons", "cluster", spec.ID, "size", spec.Size, "count", len(profile.Addons))
+
+		// The repository provisioner logs the repository and commit it creates.
 		if err := repo.Seed(ctx, repoProv, spec, profile); err != nil {
 			return fmt.Errorf("seeding repository for %s: %w", spec.ID, err)
 		}
-
-		logger.Info("Seeded Repository", "cluster", spec.ID, "size", spec.Size)
 		return nil
 	}
 }
@@ -198,7 +199,9 @@ func ReadyReconcile(
 	}
 
 	return func(ctx context.Context, spec core.ClusterSpec, _ registry.Record) error {
+		stopWaiting := logWhileWaiting(ctx, logger, spec.ID, "cluster infra changes")
 		change, err := cloud.Cluster.Reconcile(ctx, spec)
+		stopWaiting()
 		if err != nil {
 			return fmt.Errorf("reconciling infra for %s: %w", spec.ID, err)
 		}
@@ -219,21 +222,17 @@ func ReadyReconcile(
 		if err != nil {
 			return fmt.Errorf("building kubernetes client config for %s: %w", spec.ID, err)
 		}
-		if err := installer.Install(ctx, restConfig, addon); err != nil {
+		if err := withHeartbeat(ctx, logger, spec.ID, "Argo CD to become ready", func() error {
+			return installer.Install(ctx, restConfig, addon)
+		}); err != nil {
 			return fmt.Errorf("reconciling argocd release for %s: %w", spec.ID, err)
 		}
 
 		// addons.yaml and apps/*.yaml are reconciled together from a single
-		// repository Clone so a no-change apply halves its GitHub API calls.
-		committed, appsCommitted, err := repo.ReconcileReady(ctx, repoProv, spec, profile)
-		if err != nil {
+		// repository Clone so a no-change apply halves its GitHub API calls. The
+		// repository provisioner logs each commit it makes.
+		if _, _, err := repo.ReconcileReady(ctx, repoProv, spec, profile); err != nil {
 			return fmt.Errorf("reconciling repository for %s: %w", spec.ID, err)
-		}
-		if committed {
-			logger.Info("Committed Addon Changes", "cluster", spec.ID, "size", spec.Size)
-		}
-		if appsCommitted {
-			logger.Info("Committed App-Of-Apps Changes", "cluster", spec.ID, "size", spec.Size)
 		}
 		return nil
 	}
@@ -268,30 +267,37 @@ func Teardown(cloud Cloud, repoProv repo.Provisioner, logger *slog.Logger) Teard
 		// for minutes; say so rather than looking hung.
 		logger.Info("Deleting Cluster",
 			"cluster", spec.ID, "note", "node pools drain first; takes several minutes")
-		if err := cloud.Cluster.Delete(ctx, spec); err != nil {
+		started := time.Now()
+		if err := withHeartbeat(ctx, logger, spec.ID, "node pools to drain", func() error {
+			return cloud.Cluster.Delete(ctx, spec)
+		}); err != nil {
 			return fmt.Errorf("deleting cluster %s: %w", spec.ID, err)
 		}
 
 		// Delete only requests the teardown. Waiting for the cloud to report the
 		// cluster gone is what makes the decommissioned phase honest: the caller
 		// records it only after this returns.
-		stopWaiting := logWhileWaiting(ctx, logger, spec.ID, "cluster deletion")
-		err := provisioner.WaitUntilGone(ctx, cloud.Cluster, spec, cloud.Wait)
-		stopWaiting()
-		if err != nil {
+		if err := withHeartbeat(ctx, logger, spec.ID, "cluster deletion", func() error {
+			return provisioner.WaitUntilGone(ctx, cloud.Cluster, spec, waitOptions(cloud, logger))
+		}); err != nil {
 			return fmt.Errorf("waiting for cluster %s to be deleted: %w", spec.ID, err)
 		}
-		logger.Info("Deleted Cluster", "cluster", spec.ID)
+		logger.Info("Deleted Cluster", "cluster", spec.ID, "took", time.Since(started))
 
 		// Reverses EnsureNetwork, symmetric with createClusterStep calling it on
 		// the way up. Identified by deterministic name rather than spec.Subnets,
 		// so this is safe even when delete was not given the same --subnets an
 		// earlier apply was.
 		if cloud.Network != nil {
-			if err := cloud.Network.DeleteNetwork(ctx, spec); err != nil {
+			started := time.Now()
+			if err := withHeartbeat(ctx, logger, spec.ID, "network deletion", func() error {
+				return cloud.Network.DeleteNetwork(ctx, spec)
+			}); err != nil {
 				return fmt.Errorf("deleting network for %s: %w", spec.ID, err)
 			}
-			logger.Info("Deleted Network", "cluster", spec.ID)
+			// Not "Deleted Network": DeleteNetwork is a no-op for a network the
+			// operator supplied, and the provisioners log what they delete.
+			logger.Info("Network Teardown Complete", "cluster", spec.ID, "took", time.Since(started))
 		}
 
 		// Last, and deliberately after every cloud resource is gone: the
@@ -302,8 +308,6 @@ func Teardown(cloud Cloud, repoProv repo.Provisioner, logger *slog.Logger) Teard
 		if err := repoProv.Delete(ctx, spec); err != nil {
 			return fmt.Errorf("deleting repository for %s: %w", spec.ID, err)
 		}
-		logger.Info("Deleted Repository", "cluster", spec.ID)
-
 		return nil
 	}
 }
@@ -328,8 +332,10 @@ const (
 func drainLoadBalancers(ctx context.Context, cloud Cloud, spec core.ClusterSpec, logger *slog.Logger) error {
 	restConfig, err := restConfigFor(ctx, cloud, spec)
 	if err != nil {
-		logger.Debug("Skipped Load Balancer Drain",
-			"cluster", spec.ID, "reason", "cluster is not reachable", "error", err)
+		// Normal on a resumed delete, so not a warning, but not hidden either:
+		// it is the first clue when a load balancer outlives the cluster.
+		logger.Info("Skipped Load Balancer Drain",
+			"cluster", spec.ID, "reason", "no active cluster to connect to", "detail", err.Error())
 		return nil
 	}
 
@@ -354,8 +360,13 @@ func drainLoadBalancersWith(ctx context.Context, clientset kubernetes.Interface,
 		// Same reasoning as the RESTConfig failure above: an unreachable API
 		// server here means there is nothing left to drain, not a teardown
 		// failure.
-		logger.Debug("Skipped Load Balancer Drain",
-			"cluster", spec.ID, "reason", "could not list services", "error", err)
+		//
+		// A warning though, because the cloud just reported the cluster active:
+		// the likelier cause is that this machine cannot reach a private
+		// endpoint, and any load balancer left behind keeps billing.
+		logger.Warn("Skipped Load Balancer Drain",
+			"cluster", spec.ID, "reason", "could not list services",
+			"next", "after the delete, check the cloud console for load balancers this cluster left behind", "error", err)
 		return nil
 	}
 
@@ -369,8 +380,10 @@ func drainLoadBalancersWith(ctx context.Context, clientset kubernetes.Interface,
 		return nil
 	}
 
+	started := time.Now()
 	logger.Info("Draining Load Balancers",
-		"cluster", spec.ID, "count", len(toDelete))
+		"cluster", spec.ID, "services", serviceNames(toDelete), "timeout", drainLoadBalancersTimeout)
+	defer logWhileWaiting(ctx, logger, spec.ID, "load balancers to drain")()
 	for _, svc := range toDelete {
 		err := clientset.CoreV1().Services(svc.Namespace).Delete(ctx, svc.Name, metav1.DeleteOptions{})
 		if err != nil && !apierrors.IsNotFound(err) {
@@ -380,25 +393,26 @@ func drainLoadBalancersWith(ctx context.Context, clientset kubernetes.Interface,
 
 	deadline := time.Now().Add(drainLoadBalancersTimeout)
 	for {
-		remaining := 0
+		var remaining []corev1.Service
 		for _, svc := range toDelete {
 			_, err := clientset.CoreV1().Services(svc.Namespace).Get(ctx, svc.Name, metav1.GetOptions{})
 			switch {
 			case err == nil:
-				remaining++
+				remaining = append(remaining, svc)
 			case apierrors.IsNotFound(err):
 			default:
 				return fmt.Errorf("checking service %s/%s: %w", svc.Namespace, svc.Name, err)
 			}
 		}
-		if remaining == 0 {
-			logger.Info("Drained Load Balancers", "cluster", spec.ID)
+		if len(remaining) == 0 {
+			logger.Info("Drained Load Balancers", "cluster", spec.ID, "took", time.Since(started))
 			return nil
 		}
 		if time.Now().After(deadline) {
 			logger.Warn(
 				"Load Balancer Drain Timed Out",
-				"cluster", spec.ID, "stillPresent", remaining, "action", "proceeding with cluster deletion")
+				"cluster", spec.ID, "stillPresent", serviceNames(remaining), "action", "proceeding with cluster deletion",
+				"next", "after the delete, check the cloud console for load balancers these services left behind")
 			return nil
 		}
 
@@ -408,6 +422,15 @@ func drainLoadBalancersWith(ctx context.Context, clientset kubernetes.Interface,
 		case <-time.After(drainLoadBalancersPollInterval):
 		}
 	}
+}
+
+// serviceNames renders services as namespace/name for a log attribute.
+func serviceNames(services []corev1.Service) []string {
+	names := make([]string, len(services))
+	for i, svc := range services {
+		names[i] = svc.Namespace + "/" + svc.Name
+	}
+	return names
 }
 
 // argoCDControllerSelector matches the argo-cd chart's application
@@ -459,7 +482,9 @@ func createClusterStep(
 ) func(context.Context, core.ClusterSpec, registry.Record) error {
 	return func(ctx context.Context, spec core.ClusterSpec, _ registry.Record) error {
 		if cloud.Network != nil {
+			stopWaiting := logWhileWaiting(ctx, logger, spec.ID, "network")
 			result, err := cloud.Network.EnsureNetwork(ctx, spec)
+			stopWaiting()
 			if err != nil {
 				return fmt.Errorf("ensuring network for %s: %w", spec.ID, err)
 			}
@@ -471,21 +496,27 @@ func createClusterStep(
 			}
 		}
 
-		if err := cloud.Cluster.Create(ctx, spec); err != nil {
+		if err := withHeartbeat(ctx, logger, spec.ID, "cluster request", func() error {
+			return cloud.Cluster.Create(ctx, spec)
+		}); err != nil {
 			return fmt.Errorf("requesting cluster %s: %w", spec.ID, err)
 		}
 
-		logger.Info("Waiting For Control Plane", "cluster", spec.ID)
+		logger.Info("Waiting For Control Plane", "cluster", spec.ID, "note", "usually takes 10-20 minutes")
+		started := time.Now()
 		stopWaiting := logWhileWaiting(ctx, logger, spec.ID, "control plane")
-		_, err := provisioner.WaitUntilActive(ctx, cloud.Cluster, spec, cloud.Wait)
+		_, err := provisioner.WaitUntilActive(ctx, cloud.Cluster, spec, waitOptions(cloud, logger))
 		stopWaiting()
 		if err != nil {
 			return fmt.Errorf("waiting for cluster %s: %w", spec.ID, err)
 		}
+		logger.Info("Control Plane Active", "cluster", spec.ID, "took", time.Since(started))
 
 		// Node pools are attached after the control plane is active, so this
 		// reconcile is what actually creates them on a first run.
+		stopWaiting = logWhileWaiting(ctx, logger, spec.ID, "node pools and cluster add-ons")
 		change, err := cloud.Cluster.Reconcile(ctx, spec)
+		stopWaiting()
 		if err != nil {
 			return fmt.Errorf("reconciling cluster %s: %w", spec.ID, err)
 		}
@@ -495,6 +526,25 @@ func createClusterStep(
 
 		return nil
 	}
+}
+
+// waitOptions is cloud.Wait logging through logger. Unset, the poll failures
+// it rides out would go to slog.Default(), outside --log-format and --log-level.
+func waitOptions(cloud Cloud, logger *slog.Logger) provisioner.WaitOptions {
+	opts := cloud.Wait
+	if opts.Logger == nil {
+		opts.Logger = logger
+	}
+	return opts
+}
+
+// withHeartbeat runs fn, which may block for minutes, under logWhileWaiting.
+// A call that returns within waitingLogInterval logs nothing.
+func withHeartbeat(
+	ctx context.Context, logger *slog.Logger, cluster core.ClusterID, what string, fn func() error,
+) error {
+	defer logWhileWaiting(ctx, logger, cluster, what)()
+	return fn()
 }
 
 // waitingLogInterval is how often a long wait says it is still going. A

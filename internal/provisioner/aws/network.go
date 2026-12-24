@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"time"
 
@@ -217,6 +218,9 @@ func (p *NetworkProvisioner) ensureSubnet(
 	if len(out.Subnets) > 0 {
 		subnet := out.Subnets[0]
 		subnetID := aws.ToString(subnet.SubnetId)
+		if err := p.ensureLoadBalancerTags(ctx, name, subnet, change); err != nil {
+			return "", err
+		}
 		if aws.ToBool(subnet.MapPublicIpOnLaunch) {
 			return subnetID, nil
 		}
@@ -224,11 +228,13 @@ func (p *NetworkProvisioner) ensureSubnet(
 		return subnetID, p.enablePublicIPOnLaunch(ctx, name, subnetID, change)
 	}
 
+	tagSpecs := tagSpec(ec2types.ResourceTypeSubnet, name, n.spec)
+	tagSpecs[0].Tags = append(tagSpecs[0].Tags, loadBalancerTags()...)
 	created, err := p.c.ec2.CreateSubnet(ctx, &ec2.CreateSubnetInput{
 		VpcId:             aws.String(vpcID),
 		CidrBlock:         aws.String(cidr),
 		AvailabilityZone:  aws.String(az),
-		TagSpecifications: tagSpec(ec2types.ResourceTypeSubnet, name, n.spec),
+		TagSpecifications: tagSpecs,
 	})
 	if err != nil {
 		return "", fmt.Errorf("creating subnet %s: %w", name, err)
@@ -583,6 +589,42 @@ func isAWSErrorCode(err error, code string) bool {
 // tagNameFilter looks resources up by their deterministic Name tag, the same
 // discoverability mechanism every EnsureNetwork call in this file relies on
 // to adopt existing resources instead of erroring or duplicating.
+// loadBalancerTags mark a subnet as usable for load balancers. EKS Auto Mode
+// finds subnets only by these tags, and without them a LoadBalancer Service
+// waits forever. kubespin's subnets serve both internet-facing and internal
+// load balancers, so they carry both roles.
+func loadBalancerTags() []ec2types.Tag {
+	return []ec2types.Tag{
+		{Key: aws.String("kubernetes.io/role/elb"), Value: aws.String("1")},
+		{Key: aws.String("kubernetes.io/role/internal-elb"), Value: aws.String("1")},
+	}
+}
+
+// ensureLoadBalancerTags adds loadBalancerTags to an adopted subnet that an
+// older kubespin created without them.
+func (p *NetworkProvisioner) ensureLoadBalancerTags(
+	ctx context.Context, name string, subnet ec2types.Subnet, change *provisioner.Change,
+) error {
+	var missing []ec2types.Tag
+	for _, want := range loadBalancerTags() {
+		if !slices.ContainsFunc(subnet.Tags, func(t ec2types.Tag) bool {
+			return aws.ToString(t.Key) == aws.ToString(want.Key)
+		}) {
+			missing = append(missing, want)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if _, err := p.c.ec2.CreateTags(ctx, &ec2.CreateTagsInput{
+		Resources: []string{aws.ToString(subnet.SubnetId)}, Tags: missing,
+	}); err != nil {
+		return fmt.Errorf("tagging subnet %s for load balancers: %w", name, err)
+	}
+	record(change, "tagged subnet "+name+" for load balancers")
+	return nil
+}
+
 func tagNameFilter(name string) ec2types.Filter {
 	return ec2types.Filter{Name: aws.String("tag:Name"), Values: []string{name}}
 }

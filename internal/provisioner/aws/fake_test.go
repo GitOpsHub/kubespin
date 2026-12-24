@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/smithy-go"
+	"k8s.io/client-go/rest"
 
 	"github.com/GitOpsHub/kubespin/internal/core"
 )
@@ -30,6 +31,10 @@ type fakeAWS struct {
 
 	cluster           *ekstypes.Cluster
 	lastCreateCluster *eks.CreateClusterInput
+	lastUpdateConfig  *eks.UpdateClusterConfigInput
+	kube              fakeNodePools
+	updatePolls       int
+	updateStatus      ekstypes.UpdateStatus
 	nodeGroups        map[string]*ekstypes.Nodegroup
 	addons            map[string]*ekstypes.Addon // name -> addon
 	roles             map[string]string          // name -> arn
@@ -117,7 +122,7 @@ var mutatingCalls = []string{
 	"CreateAddon", "UpdateAddon", "CreatePodIdentityAssociation", "DeletePodIdentityAssociation",
 	"PutRolePolicy", "DeleteRolePolicy",
 	"AuthorizeSecurityGroupEgress",
-	"CreateVpc", "ModifyVpcAttribute", "CreateSubnet", "ModifySubnetAttribute",
+	"CreateVpc", "ModifyVpcAttribute", "CreateSubnet", "ModifySubnetAttribute", "CreateTags",
 	"CreateInternetGateway", "AttachInternetGateway",
 	"CreateRouteTable", "CreateRoute", "AssociateRouteTable",
 }
@@ -134,7 +139,10 @@ func (f *fakeAWS) assertNoMutations(t *testing.T) {
 }
 
 func (f *fakeAWS) clients() *Clients {
-	return &Clients{eks: f, iam: f, ec2: f, sts: f, logger: slog.Default()}
+	return &Clients{
+		eks: f, iam: f, ec2: f, sts: f, logger: slog.Default(),
+		nodePools: func(*rest.Config) (nodePoolAPI, error) { return &f.kube, nil },
+	}
 }
 
 // PresignGetCallerIdentityURL fakes stsPresignAPI without ever contacting
@@ -173,9 +181,30 @@ func (f *fakeAWS) CreateCluster(_ context.Context, in *eks.CreateClusterInput, _
 
 func (f *fakeAWS) UpdateClusterConfig(_ context.Context, in *eks.UpdateClusterConfigInput, _ ...func(*eks.Options)) (*eks.UpdateClusterConfigOutput, error) {
 	f.record("UpdateClusterConfig")
+	f.lastUpdateConfig = in
 	f.cluster.ResourcesVpcConfig.EndpointPublicAccess = aws.ToBool(in.ResourcesVpcConfig.EndpointPublicAccess)
 	f.cluster.ResourcesVpcConfig.PublicAccessCidrs = in.ResourcesVpcConfig.PublicAccessCidrs
-	return &eks.UpdateClusterConfigOutput{}, nil
+	f.cluster.Status = ekstypes.ClusterStatusUpdating
+	return &eks.UpdateClusterConfigOutput{Update: &ekstypes.Update{Id: aws.String("update-1")}}, nil
+}
+
+// DescribeUpdate reports one in-progress poll, then f.updateStatus (successful
+// by default), at which point the cluster is active again.
+func (f *fakeAWS) DescribeUpdate(context.Context, *eks.DescribeUpdateInput, ...func(*eks.Options)) (*eks.DescribeUpdateOutput, error) {
+	f.record("DescribeUpdate")
+	f.updatePolls++
+	if f.updatePolls == 1 {
+		return &eks.DescribeUpdateOutput{Update: &ekstypes.Update{Status: ekstypes.UpdateStatusInProgress}}, nil
+	}
+	f.updatePolls = 0
+	f.cluster.Status = ekstypes.ClusterStatusActive
+	status := f.updateStatus
+	if status == "" {
+		status = ekstypes.UpdateStatusSuccessful
+	}
+	return &eks.DescribeUpdateOutput{Update: &ekstypes.Update{
+		Status: status, Errors: []ekstypes.ErrorDetail{{ErrorMessage: aws.String("fake reason")}},
+	}}, nil
 }
 
 func (f *fakeAWS) DeleteCluster(context.Context, *eks.DeleteClusterInput, ...func(*eks.Options)) (*eks.DeleteClusterOutput, error) {
@@ -622,6 +651,14 @@ func (f *fakeAWS) ModifySubnetAttribute(_ context.Context, in *ec2.ModifySubnetA
 		s.MapPublicIpOnLaunch = in.MapPublicIpOnLaunch.Value
 	}
 	return &ec2.ModifySubnetAttributeOutput{}, nil
+}
+
+func (f *fakeAWS) CreateTags(_ context.Context, in *ec2.CreateTagsInput, _ ...func(*ec2.Options)) (*ec2.CreateTagsOutput, error) {
+	f.record("CreateTags")
+	for _, id := range in.Resources {
+		f.subnets[id].Tags = append(f.subnets[id].Tags, in.Tags...)
+	}
+	return &ec2.CreateTagsOutput{}, nil
 }
 
 func (f *fakeAWS) DescribeInternetGateways(_ context.Context, in *ec2.DescribeInternetGatewaysInput, _ ...func(*ec2.Options)) (*ec2.DescribeInternetGatewaysOutput, error) {

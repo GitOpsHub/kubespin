@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -514,4 +515,38 @@ func TestApply_ProvidersRequireCloudCredentials(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadSpec_AutopilotSpot(t *testing.T) {
+	aws := []string{"--cluster-id", "team-alpha", "--provider", "aws", "--region", "us-east-1", "--autopilot"}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"with --spot", append(slices.Clone(aws), "--spot"), true},
+		{"without --spot", aws, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := loadSpec(applyCmd(t, tc.args...))
+			if err != nil {
+				t.Fatalf("loadSpec: %v", err)
+			}
+			if spec.AutopilotSpot != tc.want {
+				t.Errorf("AutopilotSpot = %v, want %v", spec.AutopilotSpot, tc.want)
+			}
+			if len(spec.NodePools) != 0 {
+				t.Errorf("NodePools = %v, want none under --autopilot", spec.NodePools)
+			}
+		})
+	}
+
+	t.Run("rejected on gcp", func(t *testing.T) {
+		_, err := loadSpec(applyCmd(t, "--cluster-id", "team-alpha", "--provider", "gcp",
+			"--region", "us-central1", "--autopilot", "--spot"))
+		if !errors.Is(err, core.ErrInvalidSpec) || !strings.Contains(err.Error(), "--spot") {
+			t.Errorf("error = %v, want ErrInvalidSpec naming --spot", err)
+		}
+	})
 }

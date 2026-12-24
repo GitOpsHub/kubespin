@@ -125,24 +125,130 @@ func TestClusterProvisioner_Reconcile_NoDrift_MakesNoMutatingCalls(t *testing.T)
 	f.assertNoMutations(t)
 }
 
-func TestClusterProvisioner_Reconcile_AccessDrift(t *testing.T) {
+// AKS cannot switch the access mode of the clusters kubespin creates, so the
+// drift is an error and nothing is sent.
+func TestClusterProvisioner_Reconcile_AccessModeSwitchIsRefused(t *testing.T) {
+	for _, live := range []core.Access{core.AccessPrivate, core.AccessPublic} {
+		f := newFakeAzure()
+		spec := testSpec()
+		spec.Access = live
+		f.activeCluster(spec)
+		f.withNodePool(spec.NodePools[0])
+
+		spec.Access = core.AccessPublic
+		if live == core.AccessPublic {
+			spec.Access = core.AccessPrivate
+		}
+		if _, err := NewClusterProvisioner(f.clients()).Reconcile(t.Context(), spec); err == nil {
+			t.Errorf("%s -> %s: expected an error", live, spec.Access)
+		}
+		f.assertNoMutations(t)
+	}
+}
+
+func TestClusterProvisioner_Reconcile_AuthorizedCIDRs(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		live, want []string
+		update     bool
+	}{
+		{"restricting an open endpoint", nil, []string{"203.0.113.4/32"}, true},
+		{"replacing the list", []string{"198.51.100.0/24"}, []string{"203.0.113.4/32"}, true},
+		{"same list, other spelling", []string{"10.0.0.0/8", "203.0.113.0/24"}, []string{"203.0.113.4/24", "10.0.0.0/8"}, false},
+		{"live bare IP", []string{"203.0.113.4"}, []string{"203.0.113.4/32"}, false},
+		{"none given keeps the live allowlist", []string{"203.0.113.4/32"}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeAzure()
+			spec := testSpec()
+			spec.Access = core.AccessPublic
+			f.activeCluster(spec)
+			f.withNodePool(spec.NodePools[0])
+			live := f.cluster.Properties.APIServerAccessProfile
+			live.AuthorizedIPRanges = ptrSlice(tc.live)
+			live.DisableRunCommand = ptr(true)
+			spec.AuthorizedCIDRs = tc.want
+
+			change, err := NewClusterProvisioner(f.clients()).Reconcile(t.Context(), spec)
+			if err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			if change.Changed != tc.update {
+				t.Errorf("Changed = %v, want %v", change.Changed, tc.update)
+			}
+			if !tc.update {
+				f.assertNoMutations(t)
+				return
+			}
+			if !slices.Contains(f.calls, "UpdateCluster") {
+				t.Fatal("expected the cluster to be updated")
+			}
+			got := f.cluster.Properties.APIServerAccessProfile
+			if len(got.AuthorizedIPRanges) != 1 || *got.AuthorizedIPRanges[0] != tc.want[0] {
+				t.Errorf("authorized ranges = %v, want %v", got.AuthorizedIPRanges, tc.want)
+			}
+			if got.DisableRunCommand == nil || !*got.DisableRunCommand {
+				t.Error("the update dropped a live access profile field")
+			}
+		})
+	}
+}
+
+// A cluster that never had an allowlist may come back with no access profile.
+func TestClusterProvisioner_Reconcile_AuthorizedCIDRs_NoLiveProfile(t *testing.T) {
 	f := newFakeAzure()
 	spec := testSpec()
 	spec.Access = core.AccessPublic
 	f.activeCluster(spec)
-	f.cluster.Properties.APIServerAccessProfile.EnablePrivateCluster = ptr(true) // drifted to private
 	f.withNodePool(spec.NodePools[0])
-	p := NewClusterProvisioner(f.clients())
+	f.cluster.Properties.APIServerAccessProfile = nil
+	spec.AuthorizedCIDRs = []string{"203.0.113.4/32"}
 
-	change, err := p.Reconcile(context.Background(), spec)
-	if err != nil {
+	if _, err := NewClusterProvisioner(f.clients()).Reconcile(t.Context(), spec); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if !change.Changed {
-		t.Fatal("expected access drift to be reported as a change")
+	if got := f.cluster.Properties.APIServerAccessProfile; got == nil || len(got.AuthorizedIPRanges) != 1 {
+		t.Errorf("access profile = %+v, want one authorized range", got)
 	}
-	if *f.cluster.Properties.APIServerAccessProfile.EnablePrivateCluster {
-		t.Error("expected the cluster to have been made public")
+}
+
+// AKS wants a range's network address, not a host inside it.
+func TestClusterProvisioner_Create_CanonicalAuthorizedCIDRs(t *testing.T) {
+	f := newFakeAzure()
+	spec := testSpec()
+	spec.Access = core.AccessPublic
+	spec.AuthorizedCIDRs = []string{"203.0.113.4/24"}
+
+	if err := NewClusterProvisioner(f.clients()).Create(t.Context(), spec); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	got := f.cluster.Properties.APIServerAccessProfile.AuthorizedIPRanges
+	if len(got) != 1 || *got[0] != "203.0.113.0/24" {
+		t.Errorf("authorized ranges = %v, want 203.0.113.0/24", got)
+	}
+}
+
+// The agent pool PUT replaces the pool, so a resize has to carry its live settings.
+func TestClusterProvisioner_Reconcile_ResizeKeepsLivePoolSettings(t *testing.T) {
+	f := newFakeAzure()
+	spec := testSpec()
+	f.activeCluster(spec)
+	live := spec.NodePools[0]
+	live.MaxSize = 4
+	f.withNodePool(live)
+	props := f.agentPools["default"].Properties
+	props.NodeTaints = ptrSlice([]string{"dedicated=x:NoSchedule"})
+	props.Mode = ptr(armcontainerservice.AgentPoolModeUser)
+
+	if _, err := NewClusterProvisioner(f.clients()).Reconcile(t.Context(), spec); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	got := f.agentPools["default"].Properties
+	if derefInt32(got.MaxCount) != 5 {
+		t.Errorf("max = %d, want 5", derefInt32(got.MaxCount))
+	}
+	if len(got.NodeTaints) != 1 || *got.Mode != armcontainerservice.AgentPoolModeUser {
+		t.Errorf("taints = %v, mode = %v, want the live values kept", got.NodeTaints, *got.Mode)
 	}
 }
 
@@ -253,8 +359,12 @@ func TestClusterProvisioner_Reconcile_NewNodePool(t *testing.T) {
 	if !change.Changed {
 		t.Fatal("expected creating a node pool to be reported as a change")
 	}
-	if _, ok := f.agentPools["spot"]; !ok {
-		t.Error("expected the spot node pool to have been created")
+	ap, ok := f.agentPools["spot"]
+	if !ok {
+		t.Fatal("expected the spot node pool to have been created")
+	}
+	if *ap.Properties.Mode != armcontainerservice.AgentPoolModeUser {
+		t.Errorf("mode = %v, want User for a pool that may scale to zero", *ap.Properties.Mode)
 	}
 }
 

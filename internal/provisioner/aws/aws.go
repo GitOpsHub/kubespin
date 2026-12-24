@@ -15,6 +15,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/eks"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 
+	"k8s.io/client-go/rest"
+
 	"github.com/GitOpsHub/kubespin/internal/core"
 )
 
@@ -23,6 +25,7 @@ type eksAPI interface {
 	DescribeCluster(context.Context, *eks.DescribeClusterInput, ...func(*eks.Options)) (*eks.DescribeClusterOutput, error)
 	CreateCluster(context.Context, *eks.CreateClusterInput, ...func(*eks.Options)) (*eks.CreateClusterOutput, error)
 	UpdateClusterConfig(context.Context, *eks.UpdateClusterConfigInput, ...func(*eks.Options)) (*eks.UpdateClusterConfigOutput, error)
+	DescribeUpdate(context.Context, *eks.DescribeUpdateInput, ...func(*eks.Options)) (*eks.DescribeUpdateOutput, error)
 	DeleteCluster(context.Context, *eks.DeleteClusterInput, ...func(*eks.Options)) (*eks.DeleteClusterOutput, error)
 	ListNodegroups(context.Context, *eks.ListNodegroupsInput, ...func(*eks.Options)) (*eks.ListNodegroupsOutput, error)
 	DescribeNodegroup(context.Context, *eks.DescribeNodegroupInput, ...func(*eks.Options)) (*eks.DescribeNodegroupOutput, error)
@@ -68,6 +71,7 @@ type ec2API interface {
 	DescribeSubnets(context.Context, *ec2.DescribeSubnetsInput, ...func(*ec2.Options)) (*ec2.DescribeSubnetsOutput, error)
 	CreateSubnet(context.Context, *ec2.CreateSubnetInput, ...func(*ec2.Options)) (*ec2.CreateSubnetOutput, error)
 	ModifySubnetAttribute(context.Context, *ec2.ModifySubnetAttributeInput, ...func(*ec2.Options)) (*ec2.ModifySubnetAttributeOutput, error)
+	CreateTags(context.Context, *ec2.CreateTagsInput, ...func(*ec2.Options)) (*ec2.CreateTagsOutput, error)
 	DescribeInternetGateways(context.Context, *ec2.DescribeInternetGatewaysInput, ...func(*ec2.Options)) (*ec2.DescribeInternetGatewaysOutput, error)
 	CreateInternetGateway(context.Context, *ec2.CreateInternetGatewayInput, ...func(*ec2.Options)) (*ec2.CreateInternetGatewayOutput, error)
 	AttachInternetGateway(context.Context, *ec2.AttachInternetGatewayInput, ...func(*ec2.Options)) (*ec2.AttachInternetGatewayOutput, error)
@@ -99,6 +103,10 @@ type Clients struct {
 	ec2 ec2API
 	sts stsPresignAPI
 
+	// nodePools reaches a cluster's Karpenter NodePools, which only exist
+	// inside the cluster rather than in any AWS API.
+	nodePools func(*rest.Config) (nodePoolAPI, error)
+
 	logger *slog.Logger
 }
 
@@ -119,11 +127,12 @@ func NewClients(ctx context.Context, region string, opts ...Option) (*Clients, e
 	}
 
 	c := &Clients{
-		eks:    eks.NewFromConfig(cfg),
-		iam:    iam.NewFromConfig(cfg),
-		ec2:    ec2.NewFromConfig(cfg),
-		sts:    newSTSPresigner(cfg),
-		logger: slog.Default(),
+		eks:       eks.NewFromConfig(cfg),
+		iam:       iam.NewFromConfig(cfg),
+		ec2:       ec2.NewFromConfig(cfg),
+		sts:       newSTSPresigner(cfg),
+		nodePools: newNodePoolClient,
+		logger:    slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(c)

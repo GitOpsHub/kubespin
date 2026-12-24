@@ -46,7 +46,7 @@ func newFakeAzure() *fakeAzure {
 func (f *fakeAzure) record(name string) { f.calls = append(f.calls, name) }
 
 var mutatingCalls = []string{
-	"CreateOrUpdateCluster", "DeleteCluster", "CreateOrUpdateAgentPool",
+	"CreateOrUpdateCluster", "UpdateCluster", "DeleteCluster", "CreateOrUpdateAgentPool",
 	"CreateOrUpdateIdentity", "DeleteIdentity",
 	"CreateOrUpdateFederatedCredential", "DeleteFederatedCredential",
 	"CreateOrUpdateSecurityRule",
@@ -136,6 +136,12 @@ func (f *fakeAzure) CreateOrUpdate(_ context.Context, _, name string, cluster ar
 			},
 		}
 	}
+	return nil
+}
+
+func (f *fakeAzure) Update(_ context.Context, _, _ string, cluster armcontainerservice.ManagedCluster) error {
+	f.record("UpdateCluster")
+	f.cluster = &cluster
 	return nil
 }
 

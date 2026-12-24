@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -44,6 +45,11 @@ type fakeGCP struct {
 	// resourceInUseByAnotherResource before succeeding, modeling a GKE-managed
 	// firewall rule the cluster's own deletion has not cleaned up yet.
 	deleteNetworkInUseErrors int
+
+	lastUpdate       *containerpb.ClusterUpdate
+	missingZones     []string // reported by ListClusters as unreachable
+	operationRunning bool
+	operationError   *status.Status // carried by every finished operation
 }
 
 func newFakeGCP() *fakeGCP {
@@ -126,7 +132,7 @@ func (f *fakeGCP) GetCluster(_ context.Context, req *containerpb.GetClusterReque
 func (f *fakeGCP) ListClusters(_ context.Context, _ *containerpb.ListClustersRequest, _ ...gax.CallOption) (*containerpb.ListClustersResponse, error) {
 	f.record("ListClusters")
 	if f.cluster == nil {
-		return &containerpb.ListClustersResponse{}, nil
+		return &containerpb.ListClustersResponse{MissingZones: f.missingZones}, nil
 	}
 	listed := &containerpb.Cluster{Name: f.cluster.Name, Location: f.clusterLocation}
 	return &containerpb.ListClustersResponse{Clusters: []*containerpb.Cluster{listed}}, nil
@@ -149,14 +155,50 @@ func (f *fakeGCP) CreateCluster(_ context.Context, req *containerpb.CreateCluste
 
 func (f *fakeGCP) UpdateCluster(_ context.Context, req *containerpb.UpdateClusterRequest, _ ...gax.CallOption) (*containerpb.Operation, error) {
 	f.record("UpdateCluster")
-	//nolint:staticcheck // production code still writes these deprecated fields, see cluster.go
-	if req.Update.DesiredPrivateClusterConfig != nil {
-		f.cluster.PrivateClusterConfig = req.Update.DesiredPrivateClusterConfig //nolint:staticcheck
+	f.lastUpdate = req.Update
+	// GKE applies exactly one ClusterUpdate field per request.
+	fields := 0
+	update := reflect.ValueOf(req.Update).Elem()
+	for i := range update.NumField() {
+		if update.Type().Field(i).IsExported() && !update.Field(i).IsZero() {
+			fields++
+		}
 	}
-	if req.Update.DesiredMasterAuthorizedNetworksConfig != nil { //nolint:staticcheck
-		f.cluster.MasterAuthorizedNetworksConfig = req.Update.DesiredMasterAuthorizedNetworksConfig //nolint:staticcheck
+	if fields != 1 {
+		return nil, status.Errorf(codes.InvalidArgument, "exactly one update per request, got %d", fields)
 	}
-	return &containerpb.Operation{}, nil
+	// Only fields present in the update change, as in the real API.
+	want := req.Update.GetDesiredControlPlaneEndpointsConfig().GetIpEndpointsConfig()
+	live := f.cluster.GetControlPlaneEndpointsConfig().GetIpEndpointsConfig()
+	if want.EnablePublicEndpoint != nil {
+		live.EnablePublicEndpoint = want.EnablePublicEndpoint
+	}
+	if want.AuthorizedNetworksConfig != nil {
+		live.AuthorizedNetworksConfig = want.AuthorizedNetworksConfig
+	}
+	return f.startOperation(), nil
+}
+
+// startOperation returns a running operation; the next GetOperation finishes it.
+func (f *fakeGCP) startOperation() *containerpb.Operation {
+	f.operationRunning = true
+	return &containerpb.Operation{Name: "operation-1", Status: containerpb.Operation_RUNNING}
+}
+
+func (f *fakeGCP) GetOperation(_ context.Context, req *containerpb.GetOperationRequest, _ ...gax.CallOption) (*containerpb.Operation, error) {
+	f.record("GetOperation")
+	f.operationRunning = false
+	return &containerpb.Operation{
+		Name: clusterNameFromPath(req.Name), Status: containerpb.Operation_DONE, Error: f.operationError.Proto(),
+	}, nil
+}
+
+// busy models GKE rejecting a change while another operation is in flight.
+func (f *fakeGCP) busy() error {
+	if f.operationRunning {
+		return status.Error(codes.FailedPrecondition, "Cluster is running incompatible operation")
+	}
+	return nil
 }
 
 func (f *fakeGCP) DeleteCluster(_ context.Context, _ *containerpb.DeleteClusterRequest, _ ...gax.CallOption) (*containerpb.Operation, error) {
@@ -189,21 +231,27 @@ func (f *fakeGCP) GetNodePool(_ context.Context, req *containerpb.GetNodePoolReq
 
 func (f *fakeGCP) CreateNodePool(_ context.Context, req *containerpb.CreateNodePoolRequest, _ ...gax.CallOption) (*containerpb.Operation, error) {
 	f.record("CreateNodePool")
+	if err := f.busy(); err != nil {
+		return nil, err
+	}
 	if _, ok := f.nodePools[req.NodePool.Name]; ok {
 		return nil, status.Error(codes.AlreadyExists, "node pool exists")
 	}
 	f.nodePools[req.NodePool.Name] = req.NodePool
-	return &containerpb.Operation{}, nil
+	return f.startOperation(), nil
 }
 
 func (f *fakeGCP) SetNodePoolAutoscaling(_ context.Context, req *containerpb.SetNodePoolAutoscalingRequest, _ ...gax.CallOption) (*containerpb.Operation, error) {
 	f.record("SetNodePoolAutoscaling")
+	if err := f.busy(); err != nil {
+		return nil, err
+	}
 	np, ok := f.nodePools[clusterNameFromPath(req.Name)]
 	if !ok {
 		return nil, status.Error(codes.NotFound, "node pool not found")
 	}
 	np.Autoscaling = req.Autoscaling
-	return &containerpb.Operation{}, nil
+	return f.startOperation(), nil
 }
 
 // --- Zones ---
@@ -438,10 +486,7 @@ func (f *fakeGCP) activeCluster(spec core.ClusterSpec) {
 		MasterAuth: &containerpb.MasterAuth{
 			ClusterCaCertificate: base64.StdEncoding.EncodeToString([]byte("fake-ca-cert")),
 		},
-		PrivateClusterConfig: &containerpb.PrivateClusterConfig{
-			EnablePrivateNodes:    true,
-			EnablePrivateEndpoint: spec.Access == core.AccessPrivate,
-		},
+		ControlPlaneEndpointsConfig: controlPlaneEndpointsConfig(spec),
 	}
 	if spec.Autopilot {
 		f.cluster.Autopilot = &containerpb.Autopilot{Enabled: true}

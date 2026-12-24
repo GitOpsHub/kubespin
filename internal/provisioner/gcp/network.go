@@ -74,8 +74,8 @@ func (p *NetworkProvisioner) EnsureNetwork(
 		return provisioner.NetworkResult{}, err
 	}
 
-	// GKE nodes are created with EnablePrivateNodes unless spec.PublicNodes
-	// opts out (see privateClusterConfig in cluster.go), so a Cloud Router +
+	// GKE nodes are created without public IPs unless spec.PublicNodes
+	// opts out (see networkConfig in cluster.go), so a Cloud Router +
 	// Cloud NAT is normally what gives them a path to the public internet —
 	// without one they can reach nothing outside the VPC, including the
 	// public registry an addon's image is pulled from. PublicNodes gives
@@ -315,11 +315,14 @@ func (p *NetworkProvisioner) deleteNetwork(ctx context.Context, n names) error {
 	return fmt.Errorf("deleting network %s: dependencies did not clear in time: %w", name, lastErr)
 }
 
-// isResourceInUse reports whether err is the 400 resourceInUseByAnotherResource
-// GCP returns while something still references a network being deleted —
-// here, a GKE-managed firewall rule the cluster's own deletion has not
-// finished cleaning up yet.
+// isResourceInUse reports whether err means something still references a
+// network being deleted — here, a GKE-managed firewall rule the cluster's own
+// deletion has not finished cleaning up yet. GCP reports it either as a 400
+// resourceInUseByAnotherResource or on the completed delete operation.
 func isResourceInUse(err error) bool {
+	if errors.Is(err, errResourceInUse) {
+		return true
+	}
 	var gerr *googleapi.Error
 	if !errors.As(err, &gerr) || gerr.Code != 400 {
 		return false

@@ -198,7 +198,7 @@ func (p *githubProvisioner) protectBranch(ctx context.Context, n names, branch s
 		// it would leave the cluster half-provisioned for something no retry
 		// can fix. Converge without protection and say so loudly instead.
 		p.logger.Warn("Branch Protection Unavailable",
-			"repo", n.repoName(), "branch", branch, "reason", "not supported on this GitHub plan; repository left unprotected", "error", err)
+			"cluster", n.spec.ID, "repo", n.repoName(), "branch", branch, "reason", "not supported on this GitHub plan; repository left unprotected", "error", err)
 		return nil
 	default:
 		return fmt.Errorf("protecting %s branch %s: %w", n.repoName(), branch, err)
@@ -455,7 +455,7 @@ func (p *githubProvisioner) Push(
 		}
 
 		p.logger.Warn("Branch Advanced, Retrying Push",
-			"repo", n.repoName(), "branch", checkout.branch, "attempt", attempt)
+			"cluster", checkout.spec.ID, "repo", n.repoName(), "branch", checkout.branch, "attempt", attempt)
 		select {
 		case <-ctx.Done():
 			return false, fmt.Errorf("waiting to retry push to %s: %w", n.repoName(), ctx.Err())

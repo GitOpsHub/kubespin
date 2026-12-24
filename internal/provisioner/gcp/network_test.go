@@ -2,8 +2,11 @@ package gcp
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+
+	compute "google.golang.org/api/compute/v1"
 )
 
 // An existing spec's subnets pass through unchanged — the operator owns
@@ -233,5 +236,18 @@ func TestDeleteNetwork_RetriesResourceInUseOnDeleteNetwork(t *testing.T) {
 	networkName := "kubespin-" + spec.ID.String()
 	if _, ok := f.networks[networkName]; ok {
 		t.Error("network still present after DeleteNetwork retried past resourceInUseByAnotherResource")
+	}
+}
+
+// GCP can accept the delete and only report the conflict on the finished
+// operation; that has to be retried just like the immediate 400.
+func TestIsResourceInUse_OperationError(t *testing.T) {
+	for code, want := range map[string]bool{"RESOURCE_IN_USE_BY_ANOTHER_RESOURCE": true, "QUOTA_EXCEEDED": false} {
+		err := operationError(&compute.Operation{Name: "op", Error: &compute.OperationError{
+			Errors: []*compute.OperationErrorErrors{{Code: code, Message: "boom"}},
+		}})
+		if got := isResourceInUse(fmt.Errorf("compute: delete network: %w", err)); got != want {
+			t.Errorf("isResourceInUse(%s) = %v, want %v", code, got, want)
+		}
 	}
 }

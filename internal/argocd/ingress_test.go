@@ -1,6 +1,7 @@
 package argocd
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/GitOpsHub/kubespin/internal/core"
@@ -223,8 +224,9 @@ func TestApplyProfileIngressDefaults_ArgoCDAndIngressNginxStayPublic(t *testing.
 		}
 		server, _ := argo["server"].(map[string]any)
 		service, _ := server["service"].(map[string]any)
-		if len(service) != 1 || service["type"] != "LoadBalancer" {
-			t.Errorf("%s: server.service = %v, want only type LoadBalancer", access, service)
+		declared, _ := ServerLoadBalancerValues["server"].(map[string]any)
+		if service["type"] != "LoadBalancer" || !reflect.DeepEqual(service, declared["service"]) {
+			t.Errorf("%s: server.service = %v, want it exactly as declared: %v", access, service, declared["service"])
 		}
 		if _, ok := patched.Addons[1].Values["controller"]; ok {
 			t.Errorf("%s: ingress-nginx controller values were patched: %v", access, patched.Addons[1].Values["controller"])

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -26,11 +27,16 @@ type ClusterProvisioner struct {
 
 	// wait tunes the polls Delete makes while node groups drain.
 	wait provisioner.WaitOptions
+
+	// kubeRetryInterval spaces retries against the cluster's own API server.
+	kubeRetryInterval time.Duration
 }
 
 // NewClusterProvisioner builds an EKS provisioner over the given clients.
 func NewClusterProvisioner(c *Clients) *ClusterProvisioner {
-	return &ClusterProvisioner{c: c, wait: provisioner.DefaultWaitOptions()}
+	return &ClusterProvisioner{
+		c: c, wait: provisioner.DefaultWaitOptions(), kubeRetryInterval: spotNodePoolInterval,
+	}
 }
 
 // Provider identifies this implementation's cloud.
@@ -77,7 +83,11 @@ func (p *ClusterProvisioner) Create(ctx context.Context, spec core.ClusterSpec) 
 	}
 
 	if state.Status == provisioner.StatusActive {
-		return p.ensureComputeAndAddons(ctx, spec, state, nil)
+		// Through Reconcile, so the API server's allowlist converges before
+		// anything needs to reach it: a first run given the wrong CIDR could
+		// otherwise never be corrected by a rerun.
+		_, err := p.Reconcile(ctx, spec)
+		return err
 	}
 	return nil
 }
@@ -140,7 +150,7 @@ func vpcConfig(spec core.ClusterSpec) *ekstypes.VpcConfigRequest {
 		EndpointPublicAccess:  aws.Bool(spec.Access == core.AccessPublic),
 	}
 	if spec.Access == core.AccessPublic && len(spec.AuthorizedCIDRs) > 0 {
-		cfg.PublicAccessCidrs = spec.AuthorizedCIDRs
+		cfg.PublicAccessCidrs = canonicalCIDRs(spec.AuthorizedCIDRs)
 	}
 	return cfg
 }
@@ -301,7 +311,7 @@ func (p *ClusterProvisioner) Reconcile(ctx context.Context, spec core.ClusterSpe
 		spec.Subnets = cluster.ResourcesVpcConfig.SubnetIds
 	}
 
-	accessChange, err := p.reconcileAccess(ctx, spec, state)
+	accessChange, err := p.reconcileAccess(ctx, spec, state, cluster.ResourcesVpcConfig)
 	if err != nil {
 		return change, err
 	}
@@ -317,15 +327,27 @@ func (p *ClusterProvisioner) Reconcile(ctx context.Context, spec core.ClusterSpe
 // cluster, in dependency order: the network add-ons (their configuration
 // fixes a node group's max-pods at creation), the node groups, the add-ons
 // that need nodes, then the cluster-autoscaler identity. Auto Mode manages
-// its own nodes and scaling, so it only gets the add-ons it lacks.
+// its own nodes and scaling, so it only gets the add-ons it lacks, plus the
+// spot NodePool — before any add-on, so the first node launched is spot too.
 func (p *ClusterProvisioner) ensureComputeAndAddons(
 	ctx context.Context, spec core.ClusterSpec, state provisioner.ClusterState, change *provisioner.Change,
 ) error {
 	if err := p.ensureManagedAddons(ctx, spec, networkAddons(), state.Autopilot, change); err != nil {
 		return err
 	}
-	if !state.Autopilot {
+	switch {
+	case !state.Autopilot:
+		if spec.AutopilotSpot {
+			return fmt.Errorf("%w: %s is not an EKS Auto Mode cluster, so it cannot take an Auto Mode spot node pool",
+				core.ErrInvalidSpec, spec.ID)
+		}
 		if err := p.ensureNodeGroups(ctx, spec, change); err != nil {
+			return err
+		}
+	// A spec that does not mention Auto Mode says nothing about its spot
+	// pool either, so the pool is left alone.
+	case spec.Autopilot:
+		if err := p.reconcileSpotNodePool(ctx, spec, change); err != nil {
 			return err
 		}
 	}
@@ -338,26 +360,114 @@ func (p *ClusterProvisioner) ensureComputeAndAddons(
 	return p.ensureClusterAutoscalerIdentity(ctx, spec, change)
 }
 
+// reconcileAccess converges the endpoint's access mode and, on a public one,
+// the CIDRs allowed to reach it.
+//
+// On an already-public cluster, a spec without authorizedCIDRs leaves the live
+// allowlist alone: an apply that merely forgot --authorized-cidrs must not
+// widen it. Going from private to public without any is EKS's open default,
+// so that is warned about.
 func (p *ClusterProvisioner) reconcileAccess(
-	ctx context.Context, spec core.ClusterSpec, state provisioner.ClusterState,
+	ctx context.Context, spec core.ClusterSpec, state provisioner.ClusterState, live *ekstypes.VpcConfigResponse,
 ) (provisioner.Change, error) {
-	if state.Access == spec.Access {
+	var details []string
+	if state.Access != spec.Access {
+		details = append(details, fmt.Sprintf("access %s -> %s", state.Access, spec.Access))
+	}
+	if spec.Access == core.AccessPublic && len(spec.AuthorizedCIDRs) > 0 {
+		var current []string
+		if live != nil {
+			current = live.PublicAccessCidrs
+		}
+		if want := canonicalCIDRs(spec.AuthorizedCIDRs); !slices.Equal(canonicalCIDRs(current), want) {
+			details = append(details, "authorized CIDRs -> "+strings.Join(want, ", "))
+		}
+	}
+	if len(details) == 0 {
 		return provisioner.Change{}, nil
 	}
 
-	_, err := p.c.eks.UpdateClusterConfig(ctx, &eks.UpdateClusterConfigInput{
+	if state.Access != spec.Access && spec.Access == core.AccessPublic && len(spec.AuthorizedCIDRs) == 0 {
+		p.c.logger.Warn("API Server Open To The Internet",
+			"reason", "no authorized CIDRs given", "action", "pass --authorized-cidrs to restrict it")
+	}
+
+	// Subnets are left out: they are not what is changing here.
+	cfg := vpcConfig(spec)
+	cfg.SubnetIds = nil
+	out, err := p.c.eks.UpdateClusterConfig(ctx, &eks.UpdateClusterConfigInput{
 		Name:               aws.String(names{spec}.cluster()),
-		ResourcesVpcConfig: vpcConfig(spec),
+		ResourcesVpcConfig: cfg,
 	})
 	if err != nil {
-		return provisioner.Change{}, fmt.Errorf("updating access mode for %s: %w", spec.ID, err)
+		return provisioner.Change{}, fmt.Errorf("updating API server access for %s: %w", spec.ID, err)
 	}
-	p.c.logger.Info("Updated Access Mode", "from", state.Access, "to", spec.Access)
+	if out.Update != nil {
+		p.c.logger.Info("Updating API Server Access", "changes", details, "note", "takes a few minutes")
+		if err := p.waitForUpdate(ctx, spec, aws.ToString(out.Update.Id)); err != nil {
+			return provisioner.Change{}, err
+		}
+	}
+	p.c.logger.Info("Updated API Server Access", "changes", details)
 
-	return provisioner.Change{
-		Changed: true,
-		Details: []string{fmt.Sprintf("access %s -> %s", state.Access, spec.Access)},
-	}, nil
+	return provisioner.Change{Changed: true, Details: details}, nil
+}
+
+// waitForUpdate blocks until an EKS update has finished and the cluster is
+// active again. The update itself is polled because the cluster's status can
+// still read active just after a request, and does again after a failed one.
+func (p *ClusterProvisioner) waitForUpdate(ctx context.Context, spec core.ClusterSpec, id string) error {
+	deadline := time.Now().Add(p.wait.Timeout)
+	for {
+		out, err := p.c.eks.DescribeUpdate(ctx, &eks.DescribeUpdateInput{
+			Name: aws.String(names{spec}.cluster()), UpdateId: aws.String(id),
+		})
+		if err != nil {
+			return fmt.Errorf("checking update %s of %s: %w", id, spec.ID, err)
+		}
+
+		var status ekstypes.UpdateStatus
+		if out.Update != nil {
+			status = out.Update.Status
+		}
+		switch status {
+		case ekstypes.UpdateStatusSuccessful:
+			if _, err := provisioner.WaitUntilActive(ctx, p, spec, p.wait); err != nil {
+				return fmt.Errorf("waiting for %s after update %s: %w", spec.ID, id, err)
+			}
+			return nil
+		case ekstypes.UpdateStatusFailed, ekstypes.UpdateStatusCancelled:
+			var reasons []string
+			for _, e := range out.Update.Errors {
+				reasons = append(reasons, aws.ToString(e.ErrorMessage))
+			}
+			return fmt.Errorf("update %s of %s ended %s: %s", id, spec.ID, status, strings.Join(reasons, "; "))
+		case ekstypes.UpdateStatusInProgress:
+		}
+
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for update %s of %s", id, spec.ID)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for update %s of %s: %w", id, spec.ID, ctx.Err())
+		case <-time.After(p.wait.Interval):
+		}
+	}
+}
+
+// canonicalCIDRs masks, sorts and dedupes CIDRs, so two spellings of the same
+// allowlist compare equal.
+func canonicalCIDRs(cidrs []string) []string {
+	out := make([]string, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		if prefix, err := netip.ParsePrefix(cidr); err == nil {
+			cidr = prefix.Masked().String()
+		}
+		out = append(out, cidr)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // ensureNodeGroups creates missing node groups and resizes drifted ones.

@@ -8,6 +8,7 @@ package gcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -41,6 +42,7 @@ type clusterAPI interface {
 	// and resetting it to the spec on every apply would fight it.
 	SetNodePoolAutoscaling(context.Context, *containerpb.SetNodePoolAutoscalingRequest, ...gax.CallOption) (*containerpb.Operation, error)
 	DeleteNodePool(context.Context, *containerpb.DeleteNodePoolRequest, ...gax.CallOption) (*containerpb.Operation, error)
+	GetOperation(context.Context, *containerpb.GetOperationRequest, ...gax.CallOption) (*containerpb.Operation, error)
 }
 
 // firewallsAPI exists only to clean up the egress firewall rule older
@@ -72,8 +74,8 @@ type subnetworksAPI interface {
 
 // routersAPI is used only by EnsureNetwork, when spec.Subnets is empty.
 //
-// GKE cluster nodes are always created with EnablePrivateNodes (see
-// privateClusterConfig), which leaves them with no public IP; a Cloud NAT
+// GKE nodes get no public IP unless spec.PublicNodes is set (see
+// networkConfig); a Cloud NAT
 // behind a Cloud Router is the only way such a node reaches the public
 // internet at all, including to pull addon images from a public registry.
 // Without one, a kubespin-managed network builds a cluster whose nodes can
@@ -377,15 +379,25 @@ func waitRegionOperation(ctx context.Context, ops *compute.RegionOperationsServi
 	return operationError(op)
 }
 
+// errResourceInUse marks an operation that failed because something still
+// references the resource. See isResourceInUse.
+var errResourceInUse = errors.New("resource in use")
+
 func operationError(op *compute.Operation) error {
 	if op.Error == nil || len(op.Error.Errors) == 0 {
 		return nil
 	}
 	msgs := make([]string, len(op.Error.Errors))
+	inUse := false
 	for i, e := range op.Error.Errors {
 		msgs[i] = e.Message
+		inUse = inUse || e.Code == "RESOURCE_IN_USE_BY_ANOTHER_RESOURCE"
 	}
-	return fmt.Errorf("operation %s failed: %s", op.Name, strings.Join(msgs, "; "))
+	err := fmt.Errorf("operation %s failed: %s", op.Name, strings.Join(msgs, "; "))
+	if inUse {
+		return fmt.Errorf("%w: %w", errResourceInUse, err)
+	}
+	return err
 }
 
 // names derives every GCP resource name from the cluster ID, so a cluster's

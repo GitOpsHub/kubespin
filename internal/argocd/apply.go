@@ -140,6 +140,8 @@ func (a *DynamicApplier) restMapping(
 	}
 	deadline := time.Now().Add(timeout)
 
+	// Said once, not on every poll.
+	announced := false
 	for {
 		mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 		if err == nil {
@@ -156,8 +158,11 @@ func (a *DynamicApplier) restMapping(
 				obj.GetKind(), obj.GetNamespace(), obj.GetName(), gvk.GroupVersion(), timeout, err)
 		}
 
-		a.logger.Info("Waiting For Resource Type",
-			"kind", obj.GetKind(), "groupVersion", gvk.GroupVersion().String())
+		if !announced {
+			a.logger.Info("Waiting For Resource Type",
+				"kind", obj.GetKind(), "groupVersion", gvk.GroupVersion().String(), "timeout", timeout)
+			announced = true
+		}
 		mapper.Reset()
 
 		select {

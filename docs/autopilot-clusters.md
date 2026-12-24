@@ -4,9 +4,9 @@ One flag, `--autopilot`, swaps standard node-pool provisioning for each
 provider's fully-managed compute mode: **GKE Autopilot** on GCP and **EKS
 Auto Mode** on AWS. It is opt-in — omitting it leaves `apply`'s default
 behavior (manually-sized node pools, `cluster-autoscaler` as an
-addon) unchanged. **Azure has no equivalent today** (AKS's "Automatic"/Node
-Autoprovisioning mode requires an unreleased beta SDK); `--autopilot` is
-simply unsupported on `--provider azure`.
+addon) unchanged. **kubespin does not support this on Azure yet**: AKS has an
+equivalent (AKS Automatic, node autoprovisioning), but `--autopilot` is
+rejected on `--provider azure`.
 
 Argo CD is installed and the cluster is registered exactly the same way as
 any other `apply` — Autopilot/Auto Mode only change how compute is
@@ -83,11 +83,46 @@ still handled directly by the provisioner: `aws-ebs-csi-driver` is skipped
 (Auto Mode's built-in block storage replaces it) and `aws-efs-csi-driver` is
 still installed, since EFS has no Auto Mode equivalent.
 
+If you pass your own `--subnets`, tag them so Auto Mode can place load
+balancers: `kubernetes.io/role/elb=1` on public subnets and
+`kubernetes.io/role/internal-elb=1` on private ones. Without them the Argo CD
+install times out waiting for its load balancer. Subnets kubespin creates are
+tagged already.
+
+### Spot instances
+
+Add `--spot` to run an Auto Mode cluster on spot capacity:
+
+```bash
+kubespin apply \
+  --provider aws \
+  --region us-east-1 \
+  --cluster-id eks-auto-spot-01 \
+  --access public \
+  --authorized-cidrs "$(curl -s https://checkip.amazonaws.com)/32" \
+  --autopilot --spot \
+  --github-org "$GITHUB_ORG"
+```
+
+kubespin applies one extra Karpenter `NodePool`, `kubespin-spot`, before
+anything is scheduled. It outranks Auto Mode's built-in pools, so new nodes
+prefer spot. The built-in on-demand pools stay enabled as the fallback, so
+**on-demand nodes can still appear**, mostly when spot is short. Adding
+`--spot` to a running cluster affects new nodes; it does not itself replace
+the on-demand ones already there.
+
+`autopilotSpot: true` is the `cluster.yaml` equivalent. An `apply` of the same
+cluster with `--autopilot` but without `--spot` removes the pool, and its
+nodes drain onto on-demand ones.
+
+GKE Autopilot has no cluster-wide switch: request spot per pod with the
+`cloud.google.com/gke-spot: "true"` node selector.
+
 ## What `--autopilot` changes under the hood
 
 - **No node-pool flags.** `--instance-type`, `--min-size`, `--max-size`,
-  `--desired-size`, `--disk-size`, and `--spot` are all rejected if passed
-  explicitly alongside `--autopilot` — the provider manages compute itself,
+  `--desired-size`, and `--disk-size` are all rejected if passed explicitly
+  alongside `--autopilot` (and so is `--spot` on GCP) — the provider manages compute itself,
   so kubespin treats silently discarding one of these as more likely to
   surprise an operator than erroring outright.
 - **Only Argo CD in `addons.yaml`.** Every catalog Helm addon (cert-manager,
@@ -137,8 +172,8 @@ teardown.
 
 ## Azure
 
-`--autopilot` is not available for `--provider azure`. AKS's equivalent
-("Automatic" mode or Node Autoprovisioning) requires a beta version of the
-Azure SDK that kubespin does not yet depend on; standard AKS node pools with
+`--autopilot` is not available for `--provider azure`. AKS's equivalents, node
+autoprovisioning and the Automatic SKU, are in the stable Azure SDK from v7.2.0
+and v7.3.0, but kubespin is still on v6 and does not implement them; standard AKS node pools with
 the `cluster-autoscaler` addon remain the only supported path on Azure for
 now.

@@ -298,6 +298,7 @@ func TestReconcile_Drift(t *testing.T) {
 			f.calls = nil
 
 			p := NewClusterProvisioner(f.clients())
+			p.wait.Interval = time.Millisecond
 			change, err := p.Reconcile(t.Context(), desired)
 			if err != nil {
 				t.Fatalf("Reconcile: %v", err)

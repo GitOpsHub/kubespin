@@ -73,6 +73,18 @@ func TestClusterSpecValidate_Invalid(t *testing.T) {
 			},
 			"autopilot is supported only",
 		},
+		"autopilot spot without autopilot": {
+			func(s *ClusterSpec) { s.AutopilotSpot = true },
+			"autopilotSpot requires autopilot",
+		},
+		"autopilot spot on gcp": {
+			func(s *ClusterSpec) {
+				s.Provider = ProviderGCP
+				s.Autopilot = true
+				s.AutopilotSpot = true
+			},
+			"autopilotSpot requires autopilot on provider aws",
+		},
 		"duplicate node pool": {
 			func(s *ClusterSpec) { s.NodePools = append(s.NodePools, s.NodePools[0]) },
 			"duplicate node pool name",
