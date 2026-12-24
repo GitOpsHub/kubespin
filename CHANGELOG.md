@@ -12,6 +12,17 @@ Do not hand-edit past entries.
 
 ## [Unreleased]
 
+## [v1.7.0] - 2026-12-24
+### Added
+- Support spot on EKS Auto Mode and converge authorized CIDRs
+
+### Fixed
+- Verify addon health, guard delete, and grant AKS network access
+
+### Changed
+- Bump Argo CD chart to 10.20.9, wrap orchestrator errors, and add version tests
+
+
 ## [v1.6.0] - 2026-12-02
 ### Added
 - Add list and info CLI commands for cluster registry inspection
