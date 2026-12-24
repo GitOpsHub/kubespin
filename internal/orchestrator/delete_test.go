@@ -149,7 +149,7 @@ func TestTeardown_CallsClusterThenNetworkThenRepo(t *testing.T) {
 		t.Fatalf("seeding repo: %v", err)
 	}
 
-	teardown := Teardown(f.cloud(), repoProv, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	teardown := Teardown(f.cloud(), repoProv, slog.New(slog.NewTextHandler(io.Discard, nil)), SkipLoadBalancerDrain())
 	if err := teardown(t.Context(), spec, registry.Record{}); err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestTeardown_FailsWhenNetworkDeletionFails(t *testing.T) {
 		t.Fatalf("seeding repo: %v", err)
 	}
 
-	err := Teardown(f.cloud(), repoProv, quietLogger())(t.Context(), spec, registry.Record{})
+	err := Teardown(f.cloud(), repoProv, quietLogger(), SkipLoadBalancerDrain())(t.Context(), spec, registry.Record{})
 	if err == nil {
 		t.Fatal("Teardown succeeded, want the DeleteNetwork error surfaced")
 	}
@@ -203,7 +203,7 @@ func TestTeardown_WaitsForTheClusterToBeGone(t *testing.T) {
 		t.Fatalf("seeding repo: %v", err)
 	}
 
-	teardown := Teardown(f.cloud(), repoProv, quietLogger())
+	teardown := Teardown(f.cloud(), repoProv, quietLogger(), SkipLoadBalancerDrain())
 	if err := teardown(t.Context(), spec, registry.Record{}); err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestTeardown_FailsWhenTheClusterNeverGoesAway(t *testing.T) {
 		t.Fatalf("seeding repo: %v", err)
 	}
 
-	err := Teardown(f.cloud(), repoProv, quietLogger())(t.Context(), spec, registry.Record{})
+	err := Teardown(f.cloud(), repoProv, quietLogger(), SkipLoadBalancerDrain())(t.Context(), spec, registry.Record{})
 	if err == nil {
 		t.Fatal("Teardown succeeded, want a timeout waiting for the cluster to be deleted")
 	}

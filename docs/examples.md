@@ -376,9 +376,9 @@ down.
 from wherever `apply` runs (see [Architecture](architecture.md)), so
 `--access private` only works if that machine already has network reachability
 into the cluster's VPC/VNet. Running this from a laptop or a CI runner without
-VPN/peering needs `--access public --authorized-cidrs <your IP>/32` instead —
-on GCP that flag is required outright, since GKE's master-authorized-networks
-otherwise has an empty allowlist and refuses everyone, including the operator.
+VPN/peering needs `--access public --authorized-cidrs <your IP>/32` instead.
+Without `--authorized-cidrs`, a public endpoint is open to the whole internet
+on every cloud.
 `--spot` picks the cheapest viable instance type/pool size for each cloud
 (see [Low-cost dev clusters](low-cost-dev-clusters.md)).
 

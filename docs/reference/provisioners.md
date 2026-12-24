@@ -72,10 +72,9 @@ duplicates.
 </TabItem>
 <TabItem value="gcp" label="GCP">
 
-`Access: public` alone is **not** enough to reach the endpoint — GKE
-enables master-authorized-networks with an empty allowlist by default,
-so `--authorized-cidrs` must include the caller's IP before anyone,
-including the operator, can reach it. `EnablePrivateNodes` is always on,
+`Access: public` alone leaves the endpoint open to the internet. Set
+`--authorized-cidrs` to restrict it, including the caller's own IP.
+`EnablePrivateNodes` is always on,
 so a kubespin-managed network also provisions a Cloud Router + Cloud NAT
 — without it nodes have no path to pull an addon's image from a public
 registry.

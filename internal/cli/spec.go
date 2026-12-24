@@ -60,7 +60,7 @@ type spotNodePoolDefault struct {
 var spotNodePoolDefaults = map[core.Provider]spotNodePoolDefault{
 	core.ProviderAWS:   {instanceType: core.InstanceTypeAuto, minSize: 1, maxSize: 2, desiredSize: 1, diskSizeGB: 20},
 	core.ProviderGCP:   {instanceType: "e2-medium", minSize: 1, maxSize: 2, desiredSize: 1, diskSizeGB: 30},
-	core.ProviderAzure: {instanceType: "Standard_B2s", minSize: 1, maxSize: 2, desiredSize: 1, diskSizeGB: 30},
+	core.ProviderAzure: {instanceType: "Standard_D4s_v7", minSize: 1, maxSize: 2, desiredSize: 1, diskSizeGB: 30},
 }
 
 // loadSpec builds a cluster spec from --spec, or from the individual flags.

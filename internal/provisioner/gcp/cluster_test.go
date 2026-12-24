@@ -688,3 +688,38 @@ func TestNormaliseStatus(t *testing.T) {
 		}
 	}
 }
+
+// Cluster names are unique only within a location, so a same-named cluster
+// found elsewhere in the project must be proven to be this one.
+func TestLocate_SameNameElsewhere(t *testing.T) {
+	for name, tc := range map[string]struct {
+		location string
+		owned    bool
+		wantErr  bool
+		deleted  bool
+	}{
+		"ours in a zone":              {"us-central1-a", true, false, true},
+		"unrelated in another region": {"europe-west1", false, false, false},
+		"unlabelled in our region":    {"us-central1-a", false, true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeGCP()
+			spec := testSpec()
+			spec.Region = "us-central1"
+			f.activeCluster(spec)
+			f.clusterLocation = tc.location
+			f.cluster.ResourceLabels = nil
+			if tc.owned {
+				f.cluster.ResourceLabels = labels(spec)
+			}
+
+			err := NewClusterProvisioner(f.clients()).Delete(t.Context(), spec)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want error %v", err, tc.wantErr)
+			}
+			if got := f.called("DeleteCluster"); got != tc.deleted {
+				t.Errorf("DeleteCluster called = %v, want %v", got, tc.deleted)
+			}
+		})
+	}
+}

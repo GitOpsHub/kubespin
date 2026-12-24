@@ -295,6 +295,9 @@ func (p *ClusterProvisioner) Reconcile(ctx context.Context, spec core.ClusterSpe
 	if err := p.ensureNodePools(ctx, spec, &change); err != nil {
 		return change, err
 	}
+	if err := p.ensureNetworkAccess(ctx, spec, &change); err != nil {
+		return change, err
+	}
 	return change, nil
 }
 

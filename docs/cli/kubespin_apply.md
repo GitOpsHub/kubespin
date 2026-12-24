@@ -24,17 +24,16 @@ directly to the API server (via the Helm SDK) from whatever machine runs this
 command. For --access private, that means the operator's machine needs
 network reachability into the cluster's VPC/VNet (VPN, peering, or a bastion)
 — without it, apply will get stuck at the "install argocd" step with a DNS or
-connection-timeout error. --access public avoids that, but on GCP it is not
-enough by itself: GKE enables master-authorized-networks with an empty
-allowlist by default, so nothing (not even the operator) can reach the public
-endpoint until --authorized-cidrs includes the caller's IP. AWS and Azure
-public endpoints are open to 0.0.0.0/0 unless --authorized-cidrs is set.
+connection-timeout error. --access public avoids that, but a public endpoint is
+open to 0.0.0.0/0 on every cloud unless --authorized-cidrs is set. When it is,
+it must include this machine's IP.
 
 That step waits for Argo CD to actually be running, not just for its
 manifests to be accepted, so it takes a few minutes on a fresh cluster while
 images are pulled. An Argo CD that never becomes ready — pods that cannot be
 scheduled or cannot pull — fails the step there rather than looking like
-addons that silently never sync.
+addons that silently never sync. The last step then waits up to 10 minutes for
+the addons themselves, and names any that are still unhealthy.
 
 ```text
 kubespin apply [flags]
@@ -48,8 +47,7 @@ kubespin apply [flags]
     --access private \
     --github-org GitOpsHub
 
-  # GCP, public API server, larger node pool — authorized-cidrs is required on GCP
-  # for the operator's own machine to reach the endpoint and install Argo CD
+  # GCP, public API server restricted to one address, larger node pool
   kubespin apply --provider gcp --gcp-project kubernetes-dev-502710 --region us-central1 \
     --cluster-id demo-gcp --access public --authorized-cidrs 203.0.113.4/32 \
     --size small \
@@ -70,7 +68,7 @@ kubespin apply [flags]
 
 ```text
       --access string                    API server exposure: private or public (default "private")
-      --authorized-cidrs strings         CIDR blocks allowed to reach the API server when --access public (GCP: required to reach the endpoint at all, since GKE enables master-authorized-networks with an empty allowlist by default; AWS/Azure: public endpoints are open to 0.0.0.0/0 unless this is set)
+      --authorized-cidrs strings         CIDR blocks allowed to reach the API server when --access public (public endpoints are open to 0.0.0.0/0 on every cloud unless this is set)
       --autopilot[=true|false]           use each provider's fully-managed node mode instead of standard node pools: GKE Autopilot (GCP) or EKS Auto Mode (AWS). No Azure equivalent. --instance-type/--min-size/--max-size/--desired-size/--disk-size are rejected when set explicitly alongside this, since the provider manages compute itself. On AWS, add --spot to prefer spot instances, falling back to on-demand; on GCP --spot is rejected too, since GKE Autopilot picks spot per pod.
       --azure-subscription string        Azure subscription hosting the cluster (required for --provider azure)
       --cluster-id string                cluster identifier (also the repository suffix)
@@ -91,7 +89,7 @@ kubespin apply [flags]
       --region string                    cloud region
       --size string                      cluster size: small, medium, or large — determines the default addon set. Argo CD ships at every size, plus cluster-autoscaler on aws (GKE and AKS autoscale their node pools natively); medium adds Velero+Falco, large raises Pod Security policies to restricted (audit mode) and adds an OTel collector (default "small")
       --spec string                      path to a cluster.yaml describing the cluster
-      --spot[=true|false]                one flag for the cheapest dev/learning cluster on any cloud: spot/preemptible instances (AWS/GCP; AKS's default pool must stay on-demand, so this part is a no-op on --provider azure), plus a smaller default --instance-type/--min-size/--max-size/--desired-size/--disk-size sized to still run the default (--size small) addon set (1/2/1 nodes; on AWS --instance-type becomes "auto": the cheapest 2 vCPU/4 GiB+ spot types by live spot price, e.g. t3.medium/t3a.medium/c6i.large, so EKS always launches the lowest-cost pool with capacity; e2-medium on GCP, Standard_B2s on Azure) — pass any of those flags explicitly to override just that piece. On GCP this also switches to a zonal cluster (eligible for GCP's free zonal-cluster tier) and gives nodes public IPs instead of provisioning Cloud NAT, unless --zone/--gcp-public-nodes override it.
+      --spot[=true|false]                one flag for the cheapest dev/learning cluster on any cloud: spot/preemptible instances (AWS/GCP; AKS's default pool must stay on-demand, so this part is a no-op on --provider azure), plus a smaller default --instance-type/--min-size/--max-size/--desired-size/--disk-size sized to still run the default (--size small) addon set (1/2/1 nodes; on AWS --instance-type becomes "auto": the cheapest 2 vCPU/4 GiB+ spot types by live spot price, e.g. t3.medium/t3a.medium/c6i.large, so EKS always launches the lowest-cost pool with capacity; e2-medium on GCP, Standard_D4s_v7 on Azure, whose system pools need 4 vCPUs) — pass any of those flags explicitly to override just that piece. On GCP this also switches to a zonal cluster (eligible for GCP's free zonal-cluster tier) and gives nodes public IPs instead of provisioning Cloud NAT, unless --zone/--gcp-public-nodes override it.
       --subnet-cidr string               address prefix for the subnet kubespin creates when --subnets is omitted (Azure default 10.0.1.0/24, GCP default 10.0.0.0/20)
       --subnets strings                  existing subnets to place the cluster in
       --update-kubeconfig[=true|false]   update the local kubeconfig with a context for this cluster once apply succeeds, by shelling out to aws/gcloud/az (disable with --update-kubeconfig=false) (default true)

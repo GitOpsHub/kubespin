@@ -15,6 +15,11 @@ its repository, then remove the cluster's registry record.
 Once the record is removed, the cluster ID is free: a later apply with the
 same ID provisions a brand-new cluster.
 
+Load balancers are removed first, through the cluster's API server, because
+deleting the cluster would orphan them. If a running cluster cannot be reached,
+delete stops there: restore access and rerun, or pass --skip-lb-drain and check
+the cloud console for leftovers.
+
 delete is resumable exactly like apply: a failed teardown resumes from
 decommissioning on retry rather than needing to be reasoned about by hand.
 
@@ -70,6 +75,7 @@ kubespin delete [flags]
       --provider string                 cloud provider: aws, gcp, or azure
       --region string                   cloud region
       --size string                     unused by delete, kept for spec compatibility (default "small")
+      --skip-lb-drain[=true|false]      delete even though the cluster's load balancers cannot be removed first; any left behind keep billing until deleted by hand
       --spec string                     path to a cluster.yaml describing the cluster
       --spot[=true|false]               unused by delete, kept for spec compatibility
       --subnet-cidr string              unused by delete, kept for spec compatibility

@@ -299,8 +299,17 @@ func (p *ClusterProvisioner) locate(ctx context.Context, n names) (names, error)
 	if err != nil {
 		return names{}, fmt.Errorf("listing GKE clusters to locate %s: %w", n.spec.ID, err)
 	}
+	inRegion := func(loc string) bool {
+		return loc == n.spec.Region || strings.HasPrefix(loc, n.spec.Region+"-")
+	}
+	var unlabelled string
 	for _, c := range resp.GetClusters() {
-		if c.GetName() == n.cluster() {
+		if c.GetName() != n.cluster() {
+			continue
+		}
+		// A name is unique only within a location, so elsewhere in the project
+		// it may belong to someone else. The label is what makes it this one.
+		if c.GetResourceLabels()["kubespin-cluster"] == n.spec.ID.String() {
 			// Whatever GKE reports here — a zone or a region string — is
 			// exactly what controlPlaneLocation() needs to address it; this
 			// copy is local to the call, never written back to the caller's
@@ -309,11 +318,20 @@ func (p *ClusterProvisioner) locate(ctx context.Context, n names) (names, error)
 			found.located = c.GetLocation()
 			return found, nil
 		}
+		// In the cluster's own region it is more likely ours with the label
+		// stripped, and calling that absent would abandon a running cluster.
+		if inRegion(c.GetLocation()) {
+			unlabelled = c.GetLocation()
+		}
+	}
+	if unlabelled != "" {
+		return names{}, fmt.Errorf("a GKE cluster named %s exists in %s without the label kubespin-cluster=%s; "+
+			"add the label if it is this cluster, or use another --cluster-id", n.cluster(), unlabelled, n.spec.ID)
 	}
 	// An unreachable location is left out of the listing, not reported as an
 	// error, so a cluster there must not be read as already gone.
 	for _, loc := range resp.GetMissingZones() {
-		if loc == n.spec.Region || strings.HasPrefix(loc, n.spec.Region+"-") {
+		if inRegion(loc) {
 			return names{}, fmt.Errorf("locating GKE cluster %s: GKE could not list clusters in %s", n.spec.ID, loc)
 		}
 	}

@@ -134,7 +134,9 @@ func (f *fakeGCP) ListClusters(_ context.Context, _ *containerpb.ListClustersReq
 	if f.cluster == nil {
 		return &containerpb.ListClustersResponse{MissingZones: f.missingZones}, nil
 	}
-	listed := &containerpb.Cluster{Name: f.cluster.Name, Location: f.clusterLocation}
+	listed := &containerpb.Cluster{
+		Name: f.cluster.Name, Location: f.clusterLocation, ResourceLabels: f.cluster.ResourceLabels,
+	}
 	return &containerpb.ListClustersResponse{Clusters: []*containerpb.Cluster{listed}}, nil
 }
 
@@ -476,6 +478,7 @@ func testSpec() core.ClusterSpec {
 func (f *fakeGCP) activeCluster(spec core.ClusterSpec) {
 	f.cluster = &containerpb.Cluster{
 		Name:                 spec.ID.String(),
+		ResourceLabels:       labels(spec),
 		Status:               containerpb.Cluster_RUNNING,
 		Endpoint:             "203.0.113.10",
 		Network:              "default",

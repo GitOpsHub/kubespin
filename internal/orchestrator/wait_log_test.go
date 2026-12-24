@@ -96,23 +96,17 @@ func TestWaitOptions_LogsThroughTheRunsLogger(t *testing.T) {
 	}
 }
 
-// The API server refusing the Service list is the last chance to say that
-// load balancers may outlive the cluster.
-func TestDrainLoadBalancers_WarnsWhenServicesCannotBeListed(t *testing.T) {
+// An API server refusing the Service list must stop the teardown: deleting the
+// cluster anyway would orphan whatever load balancers it has.
+func TestDrainLoadBalancers_FailsWhenServicesCannotBeListed(t *testing.T) {
 	clientset := fake.NewClientset()
 	clientset.PrependReactor("list", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("dial tcp: i/o timeout")
 	})
 
-	var buf syncBuffer
-	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	if err := drainLoadBalancersWith(t.Context(), clientset, testSpec(), logger); err != nil {
-		t.Fatalf("drainLoadBalancersWith: %v", err)
-	}
-	for _, want := range []string{"level=WARN", "Skipped Load Balancer Drain", "next="} {
-		if !strings.Contains(buf.String(), want) {
-			t.Errorf("log is missing %q: %s", want, buf.String())
-		}
+	err := drainLoadBalancersWith(t.Context(), clientset, testSpec(), quietLogger())
+	if err == nil || !strings.Contains(err.Error(), "i/o timeout") {
+		t.Fatalf("err = %v, want the listing failure", err)
 	}
 }
 

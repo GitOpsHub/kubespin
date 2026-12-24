@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -35,7 +36,7 @@ type Cloud struct {
 // ready.
 func ProvisioningSteps(
 	cloud Cloud, repoProv repo.Provisioner, resolver catalog.Resolver, reg registry.Registry,
-	installer argocd.Installer, applier argocd.KubeApplier, logger *slog.Logger,
+	installer argocd.Installer, applier argocd.KubeApplier, health argocd.HealthChecker, logger *slog.Logger,
 ) map[core.Phase]Step {
 	if logger == nil {
 		logger = slog.Default()
@@ -53,6 +54,10 @@ func ProvisioningSteps(
 	steps[core.PhaseRepoPushed] = StepFunc{
 		Label: "install argocd",
 		Fn:    installArgoCDStep(cloud, installer, applier, repoProv, resolver, logger),
+	}
+	steps[core.PhaseArgoCDInstalled] = StepFunc{
+		Label: "verify addons healthy",
+		Fn:    verifyAddonsStep(cloud, health, resolver, logger),
 	}
 	return steps
 }
@@ -154,6 +159,58 @@ func installArgoCDStep(
 	}
 }
 
+// addonHealthTimeout and addonHealthInterval bound verifyAddonsStep's wait.
+// Variables only so tests need not sleep.
+var (
+	addonHealthTimeout  = 10 * time.Minute
+	addonHealthInterval = 10 * time.Second
+)
+
+// verifyAddonsStep waits for Argo CD to report every addon healthy.
+//
+// Addons still unhealthy at the timeout are named in a warning, and the
+// cluster becomes ready anyway. Only a ready cluster's apply pushes addon
+// changes, so holding the phase back would block the very apply that carries
+// the fix. Not being able to ask at all does fail the step.
+func verifyAddonsStep(
+	cloud Cloud, health argocd.HealthChecker, resolver catalog.Resolver, logger *slog.Logger,
+) func(context.Context, core.ClusterSpec, registry.Record) error {
+	return func(ctx context.Context, spec core.ClusterSpec, _ registry.Record) error {
+		profile, err := catalog.ResolveForCluster(ctx, resolver, spec)
+		if err != nil {
+			return fmt.Errorf("resolving profile for %s: %w", spec.ID, err)
+		}
+		restConfig, err := restConfigFor(ctx, cloud, spec)
+		if err != nil {
+			return fmt.Errorf("building kubernetes client config for %s: %w", spec.ID, err)
+		}
+
+		started := time.Now()
+		defer logWhileWaiting(ctx, logger, spec.ID, "addons to become healthy")()
+		for {
+			unhealthy, err := health.Unhealthy(ctx, restConfig, profile)
+			if err == nil && len(unhealthy) == 0 {
+				logger.Info("Addons Healthy", "cluster", spec.ID, "took", time.Since(started))
+				return nil
+			}
+			if time.Since(started) >= addonHealthTimeout {
+				if err != nil {
+					return fmt.Errorf("checking addon health for %s: %w", spec.ID, err)
+				}
+				logger.Warn("Addons Not Healthy", "cluster", spec.ID, "addons", unhealthy, "waited", addonHealthTimeout,
+					"next", "the cluster is usable; see each Application in Argo CD, which keeps retrying")
+				return nil
+			}
+
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("waiting for addons of %s: %w", spec.ID, ctx.Err())
+			case <-time.After(addonHealthInterval):
+			}
+		}
+	}
+}
+
 // seedRepoStep creates the cluster's repository (idempotent) and commits its
 // initial cluster.yaml, addons.yaml, and .state.yaml.
 func seedRepoStep(
@@ -248,9 +305,13 @@ func ReadyReconcile(
 // after a partial failure instead of needing to track which sub-step it
 // reached — and what lets orchestrator.Delete re-run it over an
 // already-decommissioned cluster to clean up whatever a previous run left.
-func Teardown(cloud Cloud, repoProv repo.Provisioner, logger *slog.Logger) TeardownFunc {
+func Teardown(cloud Cloud, repoProv repo.Provisioner, logger *slog.Logger, opts ...TeardownOption) TeardownFunc {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	var o teardownOptions
+	for _, opt := range opts {
+		opt(&o)
 	}
 
 	return func(ctx context.Context, spec core.ClusterSpec, _ registry.Record) error {
@@ -259,8 +320,11 @@ func Teardown(cloud Cloud, repoProv repo.Provisioner, logger *slog.Logger) Teard
 		// cloud load balancer that deleting the cluster does not clean up on its
 		// own, left orphaned — billing indefinitely — and blocking the VPC/
 		// network teardown below with a dependency violation.
-		if err := drainLoadBalancers(ctx, cloud, spec, logger); err != nil {
-			return fmt.Errorf("draining load balancers for %s: %w", spec.ID, err)
+		if o.skipDrain {
+			logger.Warn("Skipped Load Balancer Drain", "cluster", spec.ID, "reason", "asked to", "next", checkLeftoversNext)
+		} else if err := drainLoadBalancers(ctx, cloud, spec, logger); err != nil {
+			return fmt.Errorf("draining load balancers for %s (pass --skip-lb-drain to delete anyway, "+
+				"which can leave load balancers behind that keep billing): %w", spec.ID, err)
 		}
 
 		// Node pools drain before the control plane goes, so this call blocks
@@ -312,10 +376,23 @@ func Teardown(cloud Cloud, repoProv repo.Provisioner, logger *slog.Logger) Teard
 	}
 }
 
+// TeardownOption configures Teardown.
+type TeardownOption func(*teardownOptions)
+
+type teardownOptions struct{ skipDrain bool }
+
+// SkipLoadBalancerDrain deletes the cluster without draining its load
+// balancers first: the way out when its API server is gone for good.
+func SkipLoadBalancerDrain() TeardownOption {
+	return func(o *teardownOptions) { o.skipDrain = true }
+}
+
+const checkLeftoversNext = "after the delete, check the cloud console for load balancers this cluster left behind"
+
 // drainLoadBalancersTimeout/drainLoadBalancersPollInterval bound how long
 // Teardown waits for a deleted Service's cloud load balancer to actually tear
-// down before giving up and proceeding with cluster deletion anyway — a stuck
-// drain must not wedge delete forever.
+// down before the teardown fails. SkipLoadBalancerDrain is what keeps a stuck
+// drain from wedging delete forever.
 const (
 	drainLoadBalancersTimeout      = 3 * time.Minute
 	drainLoadBalancersPollInterval = 5 * time.Second
@@ -325,18 +402,38 @@ const (
 // namespaces and waits for each to actually disappear from the API before
 // returning.
 //
-// If the cluster cannot be reached at all — already deleted by an earlier,
-// interrupted teardown, or never became active in the first place — this is
-// a no-op rather than a failure: there is nothing to drain from a cluster
-// that is not there, and a resumed delete must still be able to converge.
+// A cluster that is gone, going, or never came up has nothing to drain, which
+// is what lets a resumed delete converge. A live one that cannot be reached is
+// an error: deleting it anyway would orphan load balancers that keep billing.
 func drainLoadBalancers(ctx context.Context, cloud Cloud, spec core.ClusterSpec, logger *slog.Logger) error {
+	state, err := cloud.Cluster.Describe(ctx, spec)
+	if err != nil {
+		return fmt.Errorf("checking whether %s is running: %w", spec.ID, err)
+	}
+	switch state.Status {
+	case provisioner.StatusActive, provisioner.StatusUpdating:
+	case provisioner.StatusFailed:
+		// Either it never came up, or a running cluster's last update failed.
+		// Try, but do not demand a flag to clean up a failed create.
+		if err := drainRunningCluster(ctx, cloud, spec, logger); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			logger.Warn("Load Balancers Not Drained", "cluster", spec.ID,
+				"reason", "cluster is failed", "next", checkLeftoversNext, "error", err)
+		}
+		return nil
+	case provisioner.StatusAbsent, provisioner.StatusCreating, provisioner.StatusDeleting:
+		logger.Info("Skipped Load Balancer Drain", "cluster", spec.ID, "reason", "cluster is "+string(state.Status))
+		return nil
+	}
+	return drainRunningCluster(ctx, cloud, spec, logger)
+}
+
+func drainRunningCluster(ctx context.Context, cloud Cloud, spec core.ClusterSpec, logger *slog.Logger) error {
 	restConfig, err := restConfigFor(ctx, cloud, spec)
 	if err != nil {
-		// Normal on a resumed delete, so not a warning, but not hidden either:
-		// it is the first clue when a load balancer outlives the cluster.
-		logger.Info("Skipped Load Balancer Drain",
-			"cluster", spec.ID, "reason", "no active cluster to connect to", "detail", err.Error())
-		return nil
+		return err
 	}
 
 	clientset, err := kubernetes.NewForConfig(restConfig)
@@ -357,17 +454,7 @@ func drainLoadBalancersWith(ctx context.Context, clientset kubernetes.Interface,
 
 	services, err := clientset.CoreV1().Services("").List(ctx, metav1.ListOptions{})
 	if err != nil {
-		// Same reasoning as the RESTConfig failure above: an unreachable API
-		// server here means there is nothing left to drain, not a teardown
-		// failure.
-		//
-		// A warning though, because the cloud just reported the cluster active:
-		// the likelier cause is that this machine cannot reach a private
-		// endpoint, and any load balancer left behind keeps billing.
-		logger.Warn("Skipped Load Balancer Drain",
-			"cluster", spec.ID, "reason", "could not list services",
-			"next", "after the delete, check the cloud console for load balancers this cluster left behind", "error", err)
-		return nil
+		return fmt.Errorf("listing services in %s: %w", spec.ID, err)
 	}
 
 	var toDelete []corev1.Service
@@ -409,11 +496,8 @@ func drainLoadBalancersWith(ctx context.Context, clientset kubernetes.Interface,
 			return nil
 		}
 		if time.Now().After(deadline) {
-			logger.Warn(
-				"Load Balancer Drain Timed Out",
-				"cluster", spec.ID, "stillPresent", serviceNames(remaining), "action", "proceeding with cluster deletion",
-				"next", "after the delete, check the cloud console for load balancers these services left behind")
-			return nil
+			return fmt.Errorf("load balancers still present after %s: %s",
+				drainLoadBalancersTimeout, strings.Join(serviceNames(remaining), ", "))
 		}
 
 		select {
@@ -444,8 +528,8 @@ func stopArgoCDSync(ctx context.Context, clientset kubernetes.Interface, spec co
 	statefulSets := clientset.AppsV1().StatefulSets(argocd.Namespace)
 	list, err := statefulSets.List(ctx, metav1.ListOptions{LabelSelector: argoCDControllerSelector})
 	if err != nil {
-		// Same reasoning as the Services list below: an unreachable API server
-		// means there is nothing left to stop.
+		// Not fatal here: if the API server is unreachable, listing Services
+		// fails next and stops the teardown.
 		logger.Debug("Skipped Stopping Argo CD Sync",
 			"cluster", spec.ID, "reason", "could not list application controllers", "error", err)
 		return
@@ -496,6 +580,10 @@ func createClusterStep(
 			}
 		}
 
+		if spec.Access == core.AccessPublic && len(spec.AuthorizedCIDRs) == 0 {
+			logger.Warn("API Server Open To The Internet", "cluster", spec.ID,
+				"reason", "no authorized CIDRs given", "next", "rerun with --authorized-cidrs to restrict it")
+		}
 		if err := withHeartbeat(ctx, logger, spec.ID, "cluster request", func() error {
 			return cloud.Cluster.Create(ctx, spec)
 		}); err != nil {

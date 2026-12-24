@@ -145,7 +145,7 @@ func TestLoadSpec_Spot_PicksCheapDefaultsPerProvider(t *testing.T) {
 	}{
 		{"aws", "us-east-1", core.InstanceTypeAuto, 20},
 		{"gcp", "us-central1", "e2-medium", 30},
-		{"azure", "eastus", "Standard_B2s", 30},
+		{"azure", "eastus", "Standard_D4s_v7", 30},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
 			args := []string{

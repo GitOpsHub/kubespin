@@ -23,6 +23,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/authorization/armauthorization/v2"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
@@ -77,6 +78,7 @@ type Clients struct {
 	cluster        clusterAPI
 	network        networkAPI
 	resourceGroups resourceGroupAPI
+	authorization  authorizationAPI
 
 	logger *slog.Logger
 }
@@ -124,11 +126,17 @@ func NewClients(subscription string, opts ...Option) (*Clients, error) {
 		return nil, fmt.Errorf("building resource groups client: %w", err)
 	}
 
+	assignments, err := armauthorization.NewRoleAssignmentsClient(subscription, cred, nil)
+	if err != nil {
+		return nil, fmt.Errorf("building role assignments client: %w", err)
+	}
+
 	c := &Clients{
 		subscription:   subscription,
 		cluster:        realCluster{clusters: clusters, agentPools: agentPools},
 		network:        realNetwork{vnets: vnets, subnets: subnets},
 		resourceGroups: realResourceGroups{groups: resourceGroups},
+		authorization:  realAuthorization{assignments: assignments},
 		logger:         slog.Default(),
 	}
 	for _, opt := range opts {

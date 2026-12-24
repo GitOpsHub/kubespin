@@ -25,8 +25,8 @@ kubespin apply \
   --github-org "$GITHUB_ORG"
 ```
 
-Public access (GCP requires `--authorized-cidrs` to reach the endpoint at
-all under `--access public`):
+Public access, restricted to the caller's own IP (without
+`--authorized-cidrs` it is open to the internet):
 
 ```bash
 kubespin apply \

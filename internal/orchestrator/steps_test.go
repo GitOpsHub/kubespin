@@ -157,7 +157,7 @@ func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard
 func provisioningSteps(
 	cloud Cloud, repoProv repo.Provisioner, resolver catalog.Resolver, reg registry.Registry, logger *slog.Logger,
 ) map[core.Phase]Step {
-	return ProvisioningSteps(cloud, repoProv, resolver, reg, &fakeInstaller{}, &fakeApplier{}, logger)
+	return ProvisioningSteps(cloud, repoProv, resolver, reg, &fakeInstaller{}, &fakeApplier{}, &fakeHealth{}, logger)
 }
 
 func runWithCloud(t *testing.T, f *fakeCloud) (registry.Record, error) {
@@ -284,7 +284,7 @@ func TestProvisioningSteps_InstallsArgoCDAndAppliesAppOfApps(t *testing.T) {
 	installer := &fakeInstaller{}
 	applier := &fakeApplier{}
 	repoProv := repo.NewMemory()
-	steps := ProvisioningSteps(f.cloud(), repoProv, catalog.NewBuiltinResolver(), registry.NewMemory(), installer, applier, quietLogger())
+	steps := ProvisioningSteps(f.cloud(), repoProv, catalog.NewBuiltinResolver(), registry.NewMemory(), installer, applier, &fakeHealth{}, quietLogger())
 
 	spec := testSpec()
 	// installArgoCDStep resolves the repository's clone URL, so the repo has
@@ -333,7 +333,7 @@ func TestProvisioningSteps_NoRESTConfigCapabilityIsAnError(t *testing.T) {
 	repoProv := repo.NewMemory()
 	steps := ProvisioningSteps(
 		cloud, repoProv, catalog.NewBuiltinResolver(), registry.NewMemory(),
-		&fakeInstaller{}, &fakeApplier{}, quietLogger(),
+		&fakeInstaller{}, &fakeApplier{}, &fakeHealth{}, quietLogger(),
 	)
 
 	spec := testSpec()
